@@ -75,6 +75,11 @@ static void saveTick(bool force) {
   uint8_t fresh[SETTINGS_STORE_SIZE] = {};
   size_t n = settingsEncode(settings, fresh);
   if (!memcmp(fresh, stored, n)) return;  // same as flash: no write
+#ifdef AUDIO_FULL_SCALE
+  // Forced while a sound plays: the write starves the PWM buffer and the pin can jump to 100 %,
+  // over the limit. Amp off first (a restart follows a forced save).
+  if (force) audioSuspend(true);
+#endif
   for (size_t i = 0; i < n; i++) EEPROM.write(i, fresh[i]);
   EEPROM.commit();  // erases and writes one flash sector, interrupts off
   memcpy(stored, fresh, n);

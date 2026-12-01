@@ -253,7 +253,13 @@ static int16_t nextSample() {
     mix += s * env / 256;
   }
   sampleIdx++;
+#ifdef AUDIO_FULL_SCALE
+  // Every sample goes out here, whatever the sound, gain or volume: at most AUDIO_FULL_SCALE.
+  int32_t s = constrain(mix * norm / 256 * gain / 256, -32767, 32767);
+  return s * (int32_t)(AUDIO_FULL_SCALE * 32767) / 32767;
+#else
   return constrain(mix * norm / 256 * gain / 256, -32767, 32767);
+#endif
 }
 
 static void ampTick() {

@@ -53,7 +53,8 @@ def test_current_cap(p):
     p.cmd("SNAP 30 00000003:needs")
     time.sleep(0.8)  # after the fade
     d = dbg(p)
-    check("full white while sound plays: LEDs capped at 180 mA", d.get("amp") == 1 and 150 <= d.get("led_ma", 0) <= 180, d)
+    cap = 90 if p.json("HELLO").get("board") == "hn-v2" else 180  # LED_BUDGET_SOUND_MA
+    check(f"full white while sound plays: LEDs capped at {cap} mA", d.get("amp") == 1 and cap - 30 <= d.get("led_ma", 0) <= cap, d)
     while dbg(p).get("amp") == 1:
         time.sleep(0.1)
     time.sleep(1.2)  # the cap eases back up over ~250 ms
