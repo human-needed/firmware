@@ -12,3 +12,9 @@ jobs:
         run: |
           g++ -std=gnu++17 -Wall -Ihumanneeded test/core_test.cpp humanneeded/core.cpp humanneeded/settings.cpp -o core_test
           ./core_test
+      - name: Sound level (every sound, both boards)
+        run: |
+          for flag in "" -DBOARD_HN_V2; do
+            g++ -std=gnu++17 -Wall -Itest/stub -Ihumanneeded $flag test/audio_test.cpp humanneeded/core.cpp humanneeded/settings.cpp -o audio_test
+            ./audio_test || exit 1
+          done

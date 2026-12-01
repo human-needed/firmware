@@ -23,6 +23,15 @@
 // gamma turns out to map its 16-bit input through a curve, set this to undo it: the output is
 // light^(1/LED_OUT_GAMMA). 1 = the chip is linear. Check on the pilot boards (see README).
 #define LED_OUT_GAMMA 1.0f
+// Largest share of the PWM swing any sound may use. Amp gain is 2 x 15k / (10k + 1k) = 2.73, so
+// full swing is 4.5 V peak = 1.27 W (sine) into 8 ohm; 0.79 is 3.6 V = 0.79 W, for a speaker
+// rated 0.8 W. Calculated; measure on the pilot.
+#define AUDIO_FULL_SCALE 0.79f
+// LEDs while the amp is on. Amp at AUDIO_FULL_SCALE (average of a steady sine) 283 mA + amp idle
+// 10 + 3.3 V side and LED buffer 65 + LED chips' idle 16 = 374; 90 x 1.25 (the cap's limit while
+// it eases) = 113 keeps the average at 487 of USB's 500 mA. Waveform peaks go over it.
+// Calculated; measure on the pilot.
+#define LED_BUDGET_SOUND_MA 90.0f
 #else
 #define BOARD_ID      "hn-v1"
 #define LED_16BIT     0
@@ -35,7 +44,7 @@
 #define AUDIO_RATE    25000  // AUDIO_PWM_HZ / AUDIO_PWM_OSR, so samples and PWM periods line up
 #define AMP_SD_PIN    5      // amp shutdown, high = off (rev A: pulled low; rev B: pulled up)
 #define ENABLE_AUDIO  1
-#define AUDIO_NORMALIZE 1    // amp gain is only 2: use the full PWM swing for every sound
+#define AUDIO_NORMALIZE 1    // scale every sound to full swing (hn-v2: to AUDIO_FULL_SCALE of it)
 
 // ---- Audio: MAX98357A over I2S, or PWM if the board sets AUDIO_PWM_PIN. ----
 #ifndef ENABLE_AUDIO
@@ -72,4 +81,6 @@
 #define LED_MA_PER_CHANNEL  12.0f
 #endif
 #define LED_BUDGET_MA       300.0f  // LEDs, normally
+#ifndef LED_BUDGET_SOUND_MA
 #define LED_BUDGET_SOUND_MA 180.0f  // LEDs while the amp is on (amp peak ~280 mA, USB 500 mA)
+#endif
