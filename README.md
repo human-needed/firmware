@@ -12,6 +12,8 @@ when your AI coding agent is working, done, or needs you. RP2040, Arduino sketch
 **Just want to update your puck?** Use **Update firmware** on [the settings page](https://human-needed.com/settings/).
 Builds are in [Releases](https://github.com/human-needed/firmware/releases).
 
+**Pager v1** (nRF52820 key fob) is a separate program with its own version: see [pager/README.md](pager/README.md).
+
 ## Build and flash (Windows)
 
 One-time toolchain setup:
