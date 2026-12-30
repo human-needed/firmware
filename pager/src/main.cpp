@@ -78,7 +78,7 @@ static void listenTask(uint32_t now) {
   }
   if (listening) {
     // Done early once every paired computer was heard.
-    if (timeReached(now, listenEnd) || !paired || (heardMask & paired) == paired) {
+    if (timeReached(now, listenEnd) || (paired ? (heardMask & paired) == paired : !app.facts.usb)) {
       radioStop();
       listening = false;
       app.facts.packets = radioPackets();
@@ -206,7 +206,6 @@ static void saveTask(uint32_t now) {
 }
 
 static bool guardOn = false;
-static uint32_t forceEnd = 0;
 
 static void silent() {
   motorSet(0);
@@ -214,51 +213,69 @@ static void silent() {
   hwGuard(guardOn = false);
 }
 
-// FORCE: is the part there and drawing current? Then 3 s of it at its normal full level.
-static void forceTask(uint32_t now) {
-  if (app.forceAsked) {
+static bool showing() { return app.player.showing() || app.force; }
+
+// Self-test and FORCE: how much current does the part draw, and how much of the time could it be on?
+static void measure(const Output &o) {
+  static PartTest *part = nullptr;
+  static uint32_t on, looks;
+  PartTest *now = !o.test ? nullptr : o.motor ? &app.facts.motor : &app.facts.buzzer;
+  if (now != part) {
+    part = now;
+    on = looks = 0;
+    if (!part) return;
     silent();
-    bool motor = app.forceAsked == FORCE_MOTOR;
-    uint16_t us = app.facts.usb ? hwLoadTest(motor ? PIN_MOTOR : PIN_BUZZER) : 0;
-    (motor ? app.facts.motorUs : app.facts.buzzerUs) = us;
-    app.force = app.forceAsked;
-    app.forceAsked = 0;
-    forceEnd = now + 3000;
-  } else if (app.force && timeReached(now, forceEnd)) {
-    app.force = 0;
+    *part = PartTest();
+    if (app.facts.usb) part->us = hwLoadTest(o.motor ? PIN_MOTOR : PIN_BUZZER);
+  } else if (part) {  // what the last frame switched on has settled by now
+    on += hwOnShare(o.motor);
+    looks += SHARE_LOOKS;
+    part->got = on * 1000 / looks;
   }
 }
-
-static bool showing() { return app.player.showing() || app.force || app.forceAsked; }
 
 static void outputs(uint32_t now) {
   bool muted = app.facts.muted, usb = app.facts.usb;
   Output o = app.player.at(app.cfg, muted, now);
+  if (app.force) {
+    o = Output();
+    if (timeReached(now, app.forceEnd)) app.force = 0;
+    else {
+      o.test = true;
+      o.motor = app.force == FORCE_MOTOR;
+      o.hz = o.motor ? 0 : 2700;
+    }
+  }
+  if (!app.facts.jig) measure(o);
   uint16_t steps[3];
   ledSteps(o.color, o.level, app.cfg.brightness, steps);
-  uint16_t buzzer = buzzerPermille(app.cfg.volume), motor = motorPermille(app.facts.batteryMv);
-  if (app.force) {
-    o.motor = app.force == FORCE_MOTOR;
-    o.hz = o.motor ? 0 : 2700;
-    buzzer = 500;
-  }
 
   bool loud = o.hz || o.motor;
   if (guardOn != (usb && loud)) {
     silent();
     if (loud && usb) hwGuard(guardOn = true);
   }
+  PartTest &part = o.motor ? app.facts.motor : app.facts.buzzer;
   if (!usb) app.facts.tight = false;
-  else if (hwSupplyDipped()) app.facts.tight = true;
-  if (app.facts.tight) motor = MOTOR_TIGHT;
+  else if (hwSupplyDipped()) {
+    app.facts.tight = true;
+    if (o.test) part.dipped = true;
+  }
+  uint16_t motor = app.facts.tight ? MOTOR_TIGHT : motorPermille(app.facts.batteryMv);
+  uint16_t buzzer = o.test ? 500 : buzzerPermille(app.cfg.volume);
   if (KEPT->loud && !loud && KEPT->limit < 1000) KEPT->limit = KEPT->limit < 980 ? KEPT->limit + 20 : 1000;
   KEPT->loud = loud;
   app.facts.limit = KEPT->limit;
-  motor = (uint32_t)motor * KEPT->limit / 1000;
-  buzzer = (uint32_t)buzzer * KEPT->limit / 1000;
+  if (o.test) part.want = o.motor ? motor : buzzer;
+  else {
+    motor = (uint32_t)motor * KEPT->limit / 1000;
+    buzzer = (uint32_t)buzzer * KEPT->limit / 1000;
+  }
 
-  // The light keeps the charger awake, but not while something bigger does and needs the current.
-  if (app.facts.tight && (o.motor || (o.hz && buzzer >= 50))) steps[0] = steps[1] = steps[2] = 0;
+  // The light keeps the charger awake, but not while something bigger does and needs the current. In a
+  // test it is out from the start, unless the part draws nothing: then the charger still needs it.
+  bool alone = o.test ? part.us && part.us < LOAD_NONE : app.facts.tight && (o.motor || (o.hz && buzzer >= 50));
+  if (alone) steps[0] = steps[1] = steps[2] = 0;
   else if (usb) ledForUsb(steps);
 
   // Off before on, so buzzer and motor never overlap.
@@ -302,7 +319,6 @@ int main() {
     usbTask(now);
     listenTask(now);
     onEvents(app.tracker.tick(app.cfg.every, now), now);
-    forceTask(now);
     outputs(now);
     if (isNew && app.facts.usb) { app.dirty = testNow = true; app.saveAt = now; isNew = false; }
     if (testNow && !app.dirty) { app.player.play(SHOW_SELFTEST, app.cfg, false, now); testNow = false; }

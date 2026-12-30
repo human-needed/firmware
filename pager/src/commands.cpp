@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 #include "commands.h"
 #include "version.h"
+#include <initializer_list>
 
 static char *word(char *&s) {
   while (*s == ' ') s++;
@@ -22,8 +23,9 @@ static void status(const App &app, Buf &out, uint32_t now) {
   out.addf("{\"proto\":%d,\"shown\":\"%s\",\"muted\":%s,\"mute_pin\":%d,\"battery_mv\":%u,\"low\":%s,\"charging\":%s,\"usb\":%s,\"jig\":%s",
            PAGER_PROTO, SHOW_NAMES[app.player.showing()], yes(f.muted), f.mutePin, f.batteryMv, yes(f.low),
            yes(f.charging), yes(f.usb), yes(f.jig));
-  out.addf(",\"supply\":{\"mv\":%u,\"tight\":%s,\"limit\":%u,\"motor_us\":%u,\"buzzer_us\":%u}", f.supplyMv, yes(f.tight),
-           f.limit, f.motorUs, f.buzzerUs);
+  out.addf(",\"supply\":{\"mv\":%u,\"tight\":%s,\"limit\":%u}", f.supplyMv, yes(f.tight), f.limit);
+  for (const PartTest *p : {&f.motor, &f.buzzer})
+    out.addf(",\"%s\":{\"us\":%u,\"want\":%u,\"got\":%u,\"dipped\":%s}", p == &f.motor ? "motor" : "buzzer", p->us, p->want, p->got, yes(p->dipped));
   out.addf(",\"reset\":%lu,\"saved\":%s,\"radio\":{\"checks\":%lu,\"packets\":%lu,\"frames\":%lu,\"stale\":%lu},\"hosts\":[",
            (unsigned long)app.resetReason, yes(!app.dirty), (unsigned long)f.checks, (unsigned long)f.packets,
            (unsigned long)f.frames, (unsigned long)f.stale);
@@ -101,7 +103,8 @@ void runCommand(App &app, char *line, Buf &out, uint32_t now) {
     int part = !strcasecmp(a, "motor") ? FORCE_MOTOR : !strcasecmp(a, "buzzer") ? FORCE_BUZZER : 0;
     if (!part) { out.add("ERR usage: FORCE <motor|buzzer>"); return; }
     if (app.facts.jig) { out.add("ERR not in the jig"); return; }
-    app.forceAsked = part;
+    app.force = part;
+    app.forceEnd = now + 3000;
     out.add("OK");
   } else if (is("REBOOT", 0)) {
     app.reboot = true;

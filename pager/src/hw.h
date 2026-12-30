@@ -39,6 +39,9 @@ bool hwSupplyDipped();      // the guard had to act since the last call
 // within 1 ms, so without a battery the part draws no current. Both must be off.
 #define LOAD_NONE 1000
 uint16_t hwLoadTest(int pin);
+// While the motor or buzzer runs: looks 400 times in ~0.4 ms, returns how often it was really switched on.
+#define SHARE_LOOKS 400
+int hwOnShare(bool motor);
 
 // Survives a restart, and usually a short power dip too. If the supply gave way during an alert, the
 // next start is quieter, or it would restart for ever. Every sound or vibration that ends well adds a bit.

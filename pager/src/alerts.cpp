@@ -179,12 +179,12 @@ Output Player::render(const Config &c, bool muted, uint32_t now) {
   uint32_t t = now - since;
 
   if (cur == SHOW_SELFTEST) {
-    // Each colour, the motor, then a sweep. 600 ms a step.
-    uint32_t step = t / 600;
-    if (step < 3) { o.color = 0xFF0000u >> (8 * step); o.level = 1000; }
-    else if (step == 3) o.motor = true;
-    else if (step < 8) o.hz = 1000 + (t - 4 * 600) * 3000 / 2400;
-    else cur = SHOW_NONE;
+    // One part at a time, long enough to judge: each colour 1.5 s, motor 2 s, buzzer 2 s (a sweep, then
+    // its loudest note). The pauses let the supply recover.
+    if (t < 4500) { o.color = 0xFF0000u >> (8 * (t / 1500)); o.level = 1000; }
+    else if (t >= 5000 && t < 7000) o.motor = o.test = true;
+    else if (t >= 7500 && t < 9500) { o.hz = t < 8500 ? 1000 + (t - 7500) * 3 : 2700; o.test = true; }
+    else if (t >= 9500) cur = SHOW_NONE;
     return o;
   }
 

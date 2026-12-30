@@ -456,6 +456,18 @@ uint16_t hwLoadTest(int pin) {
   return us < 1 ? 1 : us > LOAD_NONE ? LOAD_NONE : us;
 }
 
+int hwOnShare(bool motor) {
+  NRF_TIMER_Type *t = motor ? NRF_TIMER2 : NRF_TIMER1;
+  int on = 0;
+  for (int i = 0; i < SHARE_LOOKS; i++) {
+    // The pin is on inside the timer's `on` part, unless the comparator has cut it off.
+    bool above = !guarded || compAbove();
+    t->TASKS_CAPTURE[2] = 1;
+    on += above && t->CC[2] < t->CC[0];
+  }
+  return on;
+}
+
 void buzzerSet(uint16_t hz, uint16_t permille) {
   static uint32_t now = 0;
   uint32_t want = hz && permille ? (uint32_t)hz << 16 | permille : 0;

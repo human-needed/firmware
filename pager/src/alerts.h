@@ -38,6 +38,7 @@ struct Output {
   uint16_t level = 0;   // 0-1000 of the colour
   uint16_t hz = 0;      // buzzer, 0 = off
   bool motor = false;   // never on together with the buzzer (battery peak)
+  bool test = false;    // self-test: this part alone, at full, and measured
 };
 
 struct Player {

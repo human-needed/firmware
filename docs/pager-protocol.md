@@ -63,7 +63,7 @@ Same line rules as the puck's `hn-usb/2`: USB serial, ASCII lines ending in `\n`
 
 | Command | Reply | Notes |
 |---|---|---|
-| `HELLO` | `{"name":"HumanNeeded Pager","fw":"0.0.2","board":"hnp-01","serial":"HP…","proto":1}` | |
+| `HELLO` | `{"name":"HumanNeeded Pager","fw":"0.0.3","board":"hnp-01","serial":"HP…","proto":1}` | |
 | `PAIR <id> <key>` | `OK` / `ERR full …` | `id`: 8 hex, names the computer. `key`: 32 hex, random, made by the app and the same for all its pagers. The same id again replaces the key. Two blue glows |
 | `UNPAIR <id\|all>` | `OK` / `ERR not paired` | |
 | `GET <key\|all>`, `SET <key> <value>` | JSON, `OK` / `ERR …` | Saved 2 s after the last change |
@@ -71,11 +71,14 @@ Same line rules as the puck's `hn-usb/2`: USB serial, ASCII lines ending in `\n`
 | `RESET` | `OK` | Settings to defaults. Paired computers stay |
 | `TEST <needs\|done\|paired\|lost\|low\|charging\|full\|hello>` | `OK` | Preview |
 | `STATUS` | JSON | Battery, mute, paired computers (when last heard, signal), radio counters. Never shows a key |
-| `SELFTEST` | The `STATUS` JSON | Then red, green, blue, motor, buzzer sweep (5 s) |
-| `FORCE <motor\|buzzer>` | `OK` / `ERR …` | Hardware check: measures whether the part draws current (`supply` in `STATUS`), then 3 s at full, muted or not. Not for the app |
+| `SELFTEST` | The `STATUS` JSON | Then one part at a time, muted or not: red, green, blue (1.5 s each), motor (2 s), buzzer (2 s). The result is in the next `STATUS` |
+| `FORCE <motor\|buzzer>` | `OK` / `ERR …` | Only this part, 3 s, measured like `SELFTEST`. Not for the app |
 | `REBOOT` | `OK` | |
 
-`supply` in `STATUS`, meant for USB power: `mv` while nothing plays; `tight`: it sagged under the motor or buzzer, so there is no good battery; `limit`: 1000, or less after a restart in the middle of an alert; `motor_us`, `buzzer_us`: after how long full current made the supply sag, 1000 = never, 0 = not measured.
+In `STATUS`, for USB power:
+
+- `supply`: `mv` while nothing plays; `tight`: it sagged under the motor or buzzer, so there is no good battery; `limit`: 1000, or less after a restart in the middle of an alert.
+- `motor`, `buzzer`: the last `SELFTEST` or `FORCE`. `us`: after how long full current made the supply sag (1000 = never, 0 = not measured). `want`, `got`: how much of the time it should be switched on and really was, in 1/1000. `dipped`: the supply sagged and held it back.
 
 | Setting | Values | Default |
 |---|---|---|

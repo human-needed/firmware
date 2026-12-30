@@ -34,7 +34,7 @@ The version is `PAGER_FW_VERSION` in `src/version.h`, separate from the puck's.
 **Releasing (only when the user says so, after a test on a real board):** PagerFlasher takes the newest normal release that has this file. Use its own tag, and `--latest=false` so the puck's release stays "Latest":
 
 ```powershell
-gh release create pager-v0.0.2 build/pager/humanneeded-hnp-01-0.0.2.hex --repo human-needed/firmware --title "Pager firmware 0.0.2" --latest=false
+gh release create pager-v0.0.3 build/pager/humanneeded-hnp-01-0.0.3.hex --repo human-needed/firmware --title "Pager firmware 0.0.3" --latest=false
 ```
 
 ## Rules in the code that protect the hardware
@@ -65,9 +65,9 @@ gh release create pager-v0.0.2 build/pager/humanneeded-hnp-01-0.0.2.hex --repo h
 
 No battery needed.
 
-1. Put the board in the jig and flash it with PagerFlasher (it finds the release by itself), or `python flash.py <path>\humanneeded-hnp-01-0.0.2.hex`. Expect `PASS`, `mainregstatus=normal` and `approtect=FFFFFF5A`. The board stays dark and silent in the jig: that is right.
-2. Take it out and plug it into a **PC** with USB-C. White light, then once, by itself: red, green, blue, motor, rising tone. If one is missing, that part or its soldering is bad. A COM port appears, say COM7. All following commands run in `pager/tools`.
-3. `.\pager-bench.ps1 usb COM7 STATUS`. Check `"jig":false`, and `packets` going up between two calls (the radio hears Bluetooth). `SELFTEST` instead of `STATUS` repeats the test of step 2.
+1. Put the board in the jig and flash it with PagerFlasher (it finds the release by itself), or `python flash.py <path>\humanneeded-hnp-01-0.0.3.hex`. Expect `PASS`, `mainregstatus=normal` and `approtect=FFFFFF5A`. The board stays dark and silent in the jig: that is right.
+2. Take it out and plug it into a **PC** with USB-C. White light, then once, by itself, one part at a time: red, green, blue, motor (2 s), buzzer (2 s). If one is missing, see "Motor or buzzer silent or weak". A COM port appears, say COM7. All following commands run in `pager/tools`.
+3. `.\pager-bench.ps1 usb COM7 STATUS`. Check `"jig":false`, and `packets` going up between two calls (the radio hears Bluetooth; before 0.0.3 it hardly counted until paired). `SELFTEST` instead of `STATUS` repeats the test of step 2.
 4. Slide the mute switch and ask again. **Towards USB-C must say `"muted":true`.** If it is the wrong way round, change `MUTE_LEVEL` in `src/hw.h`.
 5. `.\pager-bench.ps1 pair COM7`.
 6. Move the cable to the power bank: the white light must come on and stay on. Then on the PC `.\pager-bench.ps1 done` and `.\pager-bench.ps1 needs`. Press Enter to clear it.
@@ -76,12 +76,12 @@ No battery needed.
 
 ## Motor or buzzer silent or weak
 
-`.\pager-bench.ps1 hardware COM7` (0.0.2 or newer) runs each for 3 seconds as strongly as the supply allows and measures whether it draws current. No current: solder joint, part or transistor. Current, but no movement or sound: the supply is too weak, try with the battery; if it is still dead then, the part is broken.
+`.\pager-bench.ps1 hardware COM7` (0.0.3 or newer) runs the self-test and reports. Each part runs alone, with the light out, as strongly as the supply allows. No current: solder joint, part or transistor. Current, but no movement or sound: the supply is too weak, try with the battery; if it is still dead then, the part is broken.
 
 ## Not tested on a real board
 
 - **Start-up on the battery** (high voltage mode, 3.0 V supply, DC/DC) and the crystal.
-- **USB without a battery.** 0.0.1 was tried on a board: light fine, motor dead, buzzer very quiet. Its limiter went down at every dip and never up again. 0.0.2 replaces it, and has only run in a simulation of the circuit (`emulate.py supply_loop`): motor 2.45 V or more, buzzer at more than half of its rated current. The charger's 67 mA varies from chip to chip, so a motor may still not start without a battery. A capacitor doesn't help the motor: 0.3 s of it is far more than one can hold.
+- **USB without a battery.** 0.0.1 was tried on a board: light fine, motor dead, buzzer very quiet. Its limiter went down at every dip and never up again. 0.0.3 replaces it, and has only run in a simulation of the circuit (`emulate.py supply_loop`): motor 2.45 V or more, buzzer at more than half of its rated current. The charger's 67 mA varies from chip to chip, so a motor may still not start without a battery. A capacitor doesn't help the motor: 0.3 s of it is far more than one can hold.
 - **Radio:** reception, range, pocket, both the Windows and the Mac packet.
 - **USB:** that a PC sees the port, charging, plugging and unplugging while it listens. Nordic erratum 223 (USB may act up after a reset) has no workaround in TinyUSB; Nordic never reproduced it.
 - **Battery reading:** the chip has no ADC. Its comparator is ±5 %, and Nordic gives no settling time.

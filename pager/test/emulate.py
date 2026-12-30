@@ -127,8 +127,11 @@ class Pager:
             pins = self.get(0x50000504) & (1 << 5 | 1 << 7)
             if self.weak and (pins and self.t - self.pin_on > 0.08 or any(self.outputs()[:2])):
                 self.set(addr, 1)
-        elif addr == TIMERS[1] + 0x548:         # the load test's stopwatch
-            self.set(addr, int((self.t - self.pin_on) * 1000))
+        elif addr in (TIMERS[1] + 0x548, TIMERS[2] + 0x548):
+            if any(self.outputs()[:2]):         # where the PWM is in its period
+                self.set(addr, int(self.t * 16000) % self.get(addr - 4))
+            else:                               # the load test's stopwatch
+                self.set(addr, int((self.t - self.pin_on) * 1000))
         elif addr == RADIO + 0x110:
             self.set(addr, int(not self.receiving))
 
@@ -340,12 +343,12 @@ def chip_settings():
 def usb_pairing():                              # a new board: tests itself once, then takes a pairing
     say = [(1000, b"HELLO\n"), (1500, b"STATUS\n"), (2000, b"SCHEMA\n"), (3000, b"PAIR 01020304 " + KEY.hex().encode() + b"\n"),
            (3500, b"SET volume 50\n"), (9000, b"STATUS\n"), (9500, b"x" * 1100 + b"\n"), (12000, b"REBOOT\n")]
-    p = Pager(usb=say, charging=True, hears=lambda t: air(0, 1, 50, 0, 1) if t > 7000 else None).run(14)
+    p = Pager(usb=say, charging=True, hears=lambda t: air(0, 1, 50, 0, 1) if t > 7000 else None).run(18)
     r = p.replies
     assert len(r) == 8 and '"hnp-01"' in r[0] and r[2].endswith("]}]}") and r[3] == r[4] == r[7] == "OK" and r[6].startswith("ERR"), r
     assert '"id":"01020304"' in r[5] and '"needs":false' in r[5] and '"battery_mv":3900' in r[1], r
     tones = [t for t, o in p.log if o[0]]
-    assert p.resets == 1 and tones[0] < 6500 and tones[-1] > 7500, (p.resets, tones)   # the test's tone, then the done
+    assert p.resets == 1 and 8900 < tones[0] < 9400 and tones[-1] > tones[0] + 2300, (p.resets, tones[0], tones[-1])   # the test's tone, then the done
     again = Pager(page=bytes(p.u.mem_read(0x3E000, 0x2000)), hears=lambda t: air(0, 1, 51, 0, 2)).run(6)
     assert len(again.alerts()) == 1, again.log  # still paired after the restart
 
@@ -363,16 +366,29 @@ def usb_with_battery():                         # nothing gives way: light and m
     p = Pager(page=record(), mv=4000, usb=[(20000, b"STATUS\n")], hears=lambda t: air(1, 0, 10, 1, 0) if t > 3000 else None).run(21)
     assert {o[1] for _, o in p.log} == {0, 0.66} and all(any(o[2]) for t, o in p.log if t > 50) and '"tight":false' in p.replies[0], (p.log[:9], p.replies)
 
+PARTS = r'"%s":{"us":(\d+),"want":(\d+),"got":(\d+),"dipped":(\w+)}'
+
 def force():
-    say = [(1000, b"FORCE motor\n"), (5000, b"FORCE buzzer\n"), (9000, b"STATUS\n")]
-    for weak in (True, False):
-        p = Pager(page=record(), mv=4200, usb=list(say), weak=weak).run(10)
-        status = p.replies[2]
-        times = [int(re.search(part + r'_us":(\d+)', status)[1]) for part in ("motor", "buzzer")]
-        assert all(70 <= t < 200 for t in times) if weak else times == [1000, 1000], status
-        on = [[t for t, o in p.log if o[k]] for k in (1, 0)]
-        off = [next(t for t, o in p.log if t > on[k][-1]) for k in (0, 1)]
-        assert all(2900 < off[k] - on[k][0] < 3100 for k in (0, 1)) and not p.resets, (on, off)
+    p = Pager(page=record(), mv=4200, usb=[(1000, b"FORCE motor\n"), (5000, b"FORCE buzzer\n"), (9000, b"STATUS\n")], weak=True).run(10)
+    on = [[t for t, o in p.log if o[k]] for k in (1, 0)]
+    off = [next(t for t, o in p.log if t > on[k][-1]) for k in (0, 1)]
+    assert all(2900 < off[k] - on[k][0] < 3100 for k in (0, 1)) and not p.resets, (on, off)
+
+def self_test():                                # one part at a time, nothing else on, and a report
+    for weak, share, us in ((True, 760, range(70, 200)), (False, 627, (1000,))):
+        p = Pager(page=record(), mv=4200, muted=True, usb=[(1000, b"SELFTEST\n"), (12000, b"STATUS\n")], weak=weak).run(13)
+        for i in range(3):
+            assert any(o == (0, 0, tuple(k == i for k in range(3))) for _, o in p.log), p.log[:9]
+        for k, part, want in ((1, "motor", share), (0, "buzzer", 500)):
+            n = [i for i, (_, o) in enumerate(p.log) if o[k]]
+            assert 1950 < p.log[n[-1] + 1][0] - p.log[n[0]][0] < 2050, (part, p.log)
+            assert not weak or not any(any(p.log[i][1][2]) for i in n), (part, p.log)
+            r = re.search(PARTS % part, p.replies[1])
+            assert int(r[1]) in us and int(r[2]) == want and abs(int(r[3]) - want) < 40 and r[4] == str(weak).lower(), p.replies[1]
+
+def hears_while_unpaired():                     # STATUS must show that the radio works, also with USB traffic
+    p = Pager(usb=[(9000, b"STATUS\n")], hears=lambda t: air(0, 0, 1, 0, 0) if t > 3000 else None).run(10)
+    assert p.rx_ms / p.windows > 100 and int(re.search(r'"packets":(\d+)', p.replies[0])[1]) >= 3, (p.rx_ms, p.windows, p.replies)
 
 
 def circuit(p, ohm, henry, ms=12, farad=5e-6, charger=0.067, other=0.008, guard=True, on=None):
@@ -405,6 +421,7 @@ def circuit(p, ohm, henry, ms=12, farad=5e-6, charger=0.067, other=0.008, guard=
                 if PPI + 8 * n + 4 in tasks: enabled &= ~groups[n]
         amp = max(0, amp + ((volt if pin else -0.7) - amp * ohm) / henry * dt)
         volt = min(4.2, volt + (charger - other - (amp if pin else 0)) / farad * dt)
+        assert not guard or pin == (above and (tick < end)) or tick < 8 or abs(tick - end) < 8 or events or step < 2 * period / 4, 'hwOnShare looks at the wrong thing'
         low, total, high = min(low, volt), total + amp, high + pin
     return low, total / steps, high / steps
 
@@ -421,7 +438,7 @@ def supply_loop():                              # the cut-off, with the real lin
                 assert low > 3.1 and amps > (0.055 if part == "motor" else 0.03), (part, low, amps)
 
 def new_board_on_power_bank():                  # waits for the supply, light on at once, tests itself, only once
-    p = Pager(mv=4200, usb=[], weak=True).run(12)
+    p = Pager(mv=4200, usb=[], weak=True).run(14)
     on = next(t for t, o in p.log if any(o[2]))
     assert 11 <= on <= 12 and any(o[0] for _, o in p.log) and any(o[1] for _, o in p.log) and not p.resets, (on, p.log[:4])
     again = Pager(mv=4200, usb=[], weak=True, page=bytes(p.u.mem_read(0x3E000, 132))).run(8)
@@ -434,12 +451,8 @@ def usb_after_power_dip():                      # it restarted in the middle of 
     normal = Pager(page=record(), mv=4200, usb=[], hears=lambda t: air(1, 0, 10, 1, 0) if t > 1000 else None).run(70)
     assert p.alerts() and 0.24 < p.loudest < 0.45 and normal.loudest > 0.45, (p.loudest, normal.loudest)
 
-def self_test():
-    p = Pager(page=record(), usb=[(1000, b"SELFTEST\n")]).run(9)
-    assert len({o[0] for _, o in p.log}) > 100 and any(o[1] for _, o in p.log)
 
-
-SCENARIOS = [out_of_range, low_battery, needs_until_cleared, empty_battery, silence, done, usb_pairing, self_test, jig_stays_dark, usb_without_battery, usb_with_battery, force, supply_loop, new_board_on_power_bank, usb_after_power_dip, muted, unpaired, chip_settings,
+SCENARIOS = [out_of_range, low_battery, needs_until_cleared, empty_battery, silence, done, usb_pairing, self_test, jig_stays_dark, usb_without_battery, usb_with_battery, force, supply_loop, hears_while_unpaired, new_board_on_power_bank, usb_after_power_dip, muted, unpaired, chip_settings,
              no_battery_reading, dead_crystal]
 
 

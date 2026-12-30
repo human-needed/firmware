@@ -339,10 +339,10 @@ static void testCommands(const char *schemaFile) {
   CHECK(run("UNPAIR all") == "OK" && configHostCount(app.cfg) == 0);
   CHECK(run("TEST done") == "OK" && app.player.showing() == SHOW_DONE);
   std::string schema = run("SCHEMA");
-  CHECK(run("FORCE motor") == "OK" && app.forceAsked == FORCE_MOTOR && run("force buzzer") == "OK" && app.forceAsked == FORCE_BUZZER);
+  CHECK(run("FORCE motor") == "OK" && app.force == FORCE_MOTOR && run("force buzzer") == "OK" && app.force == FORCE_BUZZER);
   CHECK(run("FORCE").substr(0, 3) == "ERR" && run("FORCE led").substr(0, 3) == "ERR");
-  app.facts.jig = true; app.forceAsked = 0;
-  CHECK(run("FORCE motor").substr(0, 3) == "ERR" && !app.forceAsked);
+  app.facts.jig = true; app.force = 0;
+  CHECK(run("FORCE motor").substr(0, 3) == "ERR" && !app.force);
   app.facts.jig = false;
   CHECK(balanced(schema) && balanced(run("GET all")) && balanced(run("SELFTEST")));
   if (schemaFile) {
