@@ -29,6 +29,17 @@ bool hwCharging();
 bool hwMutePin();
 uint16_t hwBatteryMv();     // rounded down to 0.1 V, 2700-4200; 0 = no answer. Needs the radio on
 
+// The supply (VDDH) in mV, in steps of 94. Quick, for the limits on USB power.
+uint16_t hwSupplyMv();
+void hwSupplyWatch(bool on);
+bool hwSupplyDipped();      // below ~3.3 V now, or at any moment since the last call
+
+// Survives a restart, and usually a short power dip too. If the supply gave way during an alert, the
+// next start knows how loud that was and stays below it, or it would restart for ever.
+struct Kept { uint32_t magic; uint16_t buzzer, motor; };  // 1/1000 on-time now, 0 = off
+#define KEPT ((volatile Kept *)0x20007FF0)
+#define KEPT_MAGIC 0x504B4550u
+
 void ledSet(const uint16_t steps[3]);
 void buzzerSet(uint16_t hz, uint16_t permille);
 void motorSet(uint16_t permille);

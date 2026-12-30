@@ -243,3 +243,24 @@ uint16_t buzzerPermille(uint8_t volume) {
   uint16_t p = 500u * volume * volume / 10000;
   return volume && p < 5 ? 5 : p;
 }
+
+void ledForUsb(uint16_t steps[3]) {
+  uint32_t sum = steps[0] + steps[1] + steps[2];
+  if (sum >= LED_USB_MIN) return;
+  for (int i = 0; i < 3; i++) steps[i] = sum ? steps[i] * (uint32_t)LED_USB_MIN / sum : LED_USB_MIN / 3;
+}
+
+uint16_t Governor::next(uint16_t want, uint16_t rise, bool dipped) {
+  if (dipped && level) {
+    ceiling = level > 3 * rise ? level - 2 * rise : rise;  // and never back up there
+    level = ceiling;
+  } else {
+    uint16_t top = want < ceiling ? want : ceiling;
+    level = level + rise < top ? level + rise : level > top ? level : top;
+  }
+  return level < want ? level : want;
+}
+
+void Governor::restarted(uint16_t at) {
+  if (at) ceiling = at > 20 ? at / 2 : 10;
+}

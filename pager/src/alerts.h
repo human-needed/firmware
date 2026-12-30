@@ -65,7 +65,7 @@ uint16_t tuneHz(uint8_t tune, uint32_t ms);  // 0 = rest
 
 // ---- Limits that keep the parts and the battery safe ----
 
-#define LED_TOP       8000  // PWM steps in one period
+#define LED_TOP       8000  // PWM steps in one period of 0.5 ms
 #define LED_ON_MAX    6400  // red, green and blue take turns inside 80 % of the period, never two at once
 
 // PWM steps for red, green and blue. Their sum is at most LED_ON_MAX.
@@ -74,3 +74,18 @@ void ledSteps(uint32_t color, uint16_t level, uint8_t brightness, uint16_t out[3
 uint16_t motorPermille(uint16_t mv);
 // Buzzer on-time in 1/1000 of its period: 500 is loudest.
 uint16_t buzzerPermille(uint8_t volume);
+
+// ---- On USB power there may be no battery ----
+// Then everything runs from the charger chip: 67 mA at most, with only ~9 uF behind it. It also stops
+// for some milliseconds when less than ~7 mA is drawn, and the supply would drop out. So on USB:
+//  - the light never goes below LED_USB_MIN, about 11 mA, and glows white when there is nothing to show
+//  - motor and buzzer start low and go up only as long as the supply holds (Governor)
+#define LED_USB_MIN 4000
+void ledForUsb(uint16_t steps[3]);
+
+struct Governor {
+  uint16_t level = 0, ceiling = 1000;  // 1/1000 on-time
+  // Called every frame while the part is on. `dipped`: the supply dropped since the last call.
+  void restarted(uint16_t at);         // the supply gave way at this level
+  uint16_t next(uint16_t want, uint16_t rise, bool dipped);
+};

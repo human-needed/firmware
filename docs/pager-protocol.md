@@ -63,7 +63,7 @@ Same line rules as the puck's `hn-usb/2`: USB serial, ASCII lines ending in `\n`
 
 | Command | Reply | Notes |
 |---|---|---|
-| `HELLO` | `{"name":"HumanNeeded Pager","fw":"0.1.0","board":"hnp-01","serial":"HP…","proto":1}` | |
+| `HELLO` | `{"name":"HumanNeeded Pager","fw":"0.0.1","board":"hnp-01","serial":"HP…","proto":1}` | |
 | `PAIR <id> <key>` | `OK` / `ERR full …` | `id`: 8 hex, names the computer. `key`: 32 hex, random, made by the app and the same for all its pagers. The same id again replaces the key. Two blue glows |
 | `UNPAIR <id\|all>` | `OK` / `ERR not paired` | |
 | `GET <key\|all>`, `SET <key> <value>` | JSON, `OK` / `ERR …` | Saved 2 s after the last change |

@@ -37,18 +37,21 @@ uint32_t ms() {
 
 void hwWake() { work = true; }
 
-void hwSleepUntil(uint32_t when) {
-  int32_t left = (int32_t)(when - ms());
-  if (left < 1) return;
-  if (left > 60000) left = 60000;
-  uint32_t ticks = (uint32_t)left * 32768u / 1000u;
-  if (ticks < 3) ticks = 3;  // the RTC can miss a compare that is closer than 2 ticks
+static void sleepTicks(uint32_t ticks) {
   NoInterrupts lock;
   NRF_RTC0->EVENTS_COMPARE[0] = 0;
   NRF_RTC0->CC[0] = (NRF_RTC0->COUNTER + ticks) & 0xFFFFFF;
   // Interrupts are held back, but a pending one still ends the wait: nothing can slip in between.
   if (!work) { __DSB(); __WFI(); }
   work = false;
+}
+
+void hwSleepUntil(uint32_t when) {
+  int32_t left = (int32_t)(when - ms());
+  if (left < 1) return;
+  if (left > 60000) left = 60000;
+  uint32_t ticks = (uint32_t)left * 32768u / 1000u;
+  sleepTicks(ticks < 3 ? 3 : ticks);  // the RTC can miss a compare that is closer than 2 ticks
 }
 
 // ---- 32 MHz crystal: the radio and USB both need it ----
@@ -165,6 +168,15 @@ void hwInit() {
   NVIC_SetPriority(RTC0_IRQn, 4);
   NVIC_EnableIRQ(RTC0_IRQn);
 
+  if (!inJig && hwUsbPower()) {
+    // Without a battery the charger only gives ~7 mA until the supply is above 2.9 V: sleep until then.
+    // After that it needs a load within a millisecond, or it stops again: the light.
+    for (int i = 0; i < 5000 && hwSupplyMv() < 3100; i++) sleepTicks(8);  // about 2 s at most
+    uint16_t steps[3] = {0, 0, 0};
+    ledForUsb(steps);
+    ledSet(steps);
+  }
+
   // Watchdog, 8 s. Longer than anything the main loop waits for, and long enough for a full erase
   // over the debug port (the watchdog keeps running while that happens).
   NRF_WDT->CONFIG = WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos | WDT_CONFIG_HALT_Pause << WDT_CONFIG_HALT_Pos;
@@ -240,6 +252,57 @@ uint16_t hwBatteryMv() {
   return mv;
 }
 
+// The comparator can look at VDDH/5 against 1/64 steps of its 1.2 V reference: 94 mV of supply a step.
+
+static void compStart(int step) {
+  NRF_COMP->TASKS_STOP = 1;
+  NRF_COMP->ENABLE = COMP_ENABLE_ENABLE_Enabled;
+  NRF_COMP->PSEL = COMP_PSEL_PSEL_VddhDiv5;
+  NRF_COMP->REFSEL = COMP_REFSEL_REFSEL_Int1V2;
+  NRF_COMP->MODE = COMP_MODE_MAIN_SE << COMP_MODE_MAIN_Pos | COMP_MODE_SP_Normal << COMP_MODE_SP_Pos;
+  NRF_COMP->HYST = 0;
+  NRF_COMP->TH = (uint32_t)(step + 1) << COMP_TH_THUP_Pos | (uint32_t)step << COMP_TH_THDOWN_Pos;
+  NRF_COMP->EVENTS_READY = 0;
+  NRF_COMP->TASKS_START = 1;
+  for (volatile int i = 0; i < 1000 && !NRF_COMP->EVENTS_READY; i++) {}
+  for (volatile int i = 0; i < 100; i++) {}  // ~10 us for VDDH/5 to settle
+  NRF_COMP->EVENTS_DOWN = 0;
+}
+
+static bool compAbove() {
+  NRF_COMP->TASKS_SAMPLE = 1;
+  for (volatile int i = 0; i < 10; i++) {}
+  return NRF_COMP->RESULT;
+}
+
+static void compStop() {
+  NRF_COMP->TASKS_STOP = 1;
+  NRF_COMP->ENABLE = 0;
+}
+
+uint16_t hwSupplyMv() {
+  int low = 0;  // the highest step the supply is above
+  for (int bit = 32; bit; bit >>= 1) {
+    int step = low + bit;
+    if (step > 62) continue;
+    compStart(step);
+    if (compAbove()) low = step;
+  }
+  compStop();
+  return (low + 1) * 6000 / 64;
+}
+
+void hwSupplyWatch(bool on) {
+  if (on) compStart(34);  // 3.28 V: well above the 2.9 V where the charger falls back to ~7 mA
+  else compStop();
+}
+
+bool hwSupplyDipped() {
+  bool dipped = NRF_COMP->EVENTS_DOWN || !compAbove();
+  NRF_COMP->EVENTS_DOWN = 0;
+  return dipped;
+}
+
 // ---- Light, buzzer, motor ----
 // The nRF52820 has no PWM block: a timer switches the pins through PPI and GPIOTE, without the
 // processor. GPIOTE channels: 0-2 red, green, blue; 3 buzzer; 4 motor.
@@ -270,7 +333,7 @@ static void timerOff(NRF_TIMER_Type *t) {
   t->TASKS_SHUTDOWN = 1;  // erratum 78: a stopped timer still draws current
 }
 
-// The three colours take turns inside one 2 ms period: red, then green, then blue, then dark.
+// The three colours take turns inside one 0.5 ms period: red, then green, then blue, then dark.
 // So only one LED ever draws current. New values are written in the dark part.
 static uint16_t ledNow[3];
 static uint8_t ledMask;
@@ -309,7 +372,7 @@ void ledSet(const uint16_t steps[3]) {
   if (!mask) return;
   memcpy(ledNow, steps, sizeof(ledNow));
   for (int i = 0; i < 3; i++) if (mask >> i & 1) pinToTimer(i, pins[i]);
-  timerSetup(NRF_TIMER3, 2, TIMER_SHORTS_COMPARE5_CLEAR_Msk);  // 4 MHz
+  timerSetup(NRF_TIMER3, 0, TIMER_SHORTS_COMPARE5_CLEAR_Msk);  // 16 MHz
   ledWrite();
   NRF_TIMER3->CC[3] = LED_ON_MAX + 100;
   NRF_TIMER3->CC[5] = LED_TOP;

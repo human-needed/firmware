@@ -202,15 +202,35 @@ static void saveTask(uint32_t now) {
   storeSeq++;
 }
 
+static Governor buzzerLimit, motorLimit;
+
 static void outputs(uint32_t now) {
   bool muted = app.facts.muted;
   Output o = app.player.at(app.cfg, muted, now);
   uint16_t steps[3];
   ledSteps(o.color, o.level, app.cfg.brightness, steps);
+  uint16_t buzzer = buzzerPermille(app.cfg.volume), motor = motorPermille(app.facts.batteryMv);
+
+  static bool watching = false, wasUsb = false;
+  if (app.facts.usb) {
+    ledForUsb(steps);
+    bool loud = o.hz || o.motor;
+    if (loud != watching) hwSupplyWatch(watching = loud);
+    bool dipped = watching && hwSupplyDipped();
+    if (o.hz) buzzer = buzzerLimit.next(buzzer, 10, dipped);
+    if (o.motor) motor = motorLimit.next(motor, 60, dipped);
+    else motorLimit.level = 0;  // it draws most when it starts: always from low
+  } else {
+    if (watching) hwSupplyWatch(watching = false);
+    if (wasUsb) buzzerLimit = motorLimit = Governor();
+  }
+  wasUsb = app.facts.usb;
+  KEPT->buzzer = o.hz ? buzzer : 0;
+  KEPT->motor = o.motor ? motor : 0;
   // Off before on, so buzzer and motor never overlap.
   if (!o.motor) motorSet(0);
-  buzzerSet(o.hz, buzzerPermille(app.cfg.volume));
-  if (o.motor) motorSet(motorPermille(app.facts.batteryMv));
+  buzzerSet(o.hz, buzzer);
+  if (o.motor) motorSet(motor);
   ledSet(steps);
 }
 
@@ -229,7 +249,17 @@ int main() {
     readBattery(now);
     radioStop();
   }
+  if (KEPT->magic == KEPT_MAGIC && app.resetReason == 0) {
+    buzzerLimit.restarted(KEPT->buzzer);
+    motorLimit.restarted(KEPT->motor);
+  }
+  KEPT->buzzer = KEPT->motor = 0;
+  KEPT->magic = KEPT_MAGIC;
   if (app.resetReason == 0) app.player.play(SHOW_HELLO, app.cfg, true, now);  // power-on: silent
+
+  // The jig can't test the buzzer, so a new board tests everything at its first USB power. Saving first
+  // makes sure that it happens once, whatever the supply does.
+  bool isNew = storeAt < 0 && !app.facts.jig, testNow = false;
 
   for (;;) {
     hwFeedWatchdog();
@@ -241,6 +271,8 @@ int main() {
     listenTask(now);
     onEvents(app.tracker.tick(app.cfg.every, now), now);
     outputs(now);
+    if (isNew && app.facts.usb) { app.dirty = testNow = true; app.saveAt = now; isNew = false; }
+    if (testNow && !app.dirty) { app.player.play(SHOW_SELFTEST, app.cfg, false, now); testNow = false; }
     saveTask(now);
     if (app.reboot && (!app.dirty || storeFailed >= 3) && !replyPending() && now - replySince > 50 && !app.player.showing()) NVIC_SystemReset();
 

@@ -55,8 +55,9 @@ def record():
 
 
 class Pager:
-    def __init__(self, mv=3900, jig=False, muted=False, page=None, uicr=True, hears=lambda t: None, usb=None, charging=False, crystal=True):
+    def __init__(self, mv=3900, jig=False, muted=False, page=None, uicr=True, hears=lambda t: None, usb=None, charging=False, crystal=True, weak=False):
         self.mv, self.muted, self.hears, self.charging, self.has_crystal = mv, muted, hears, charging, crystal
+        self.weak, self.dips, self.loudest = weak, 0, 0
         self.t = 0.0                            # ms
         self.log = []                           # (time, (buzzer Hz, motor share, LEDs lit)) at every change
         self.notes, self.bad = [], []           # UICR writes; rules that were broken
@@ -118,8 +119,23 @@ class Pager:
             self.set(addr, 0 if self.commands is None else 3)
         elif addr == 0x50000510:                # GPIO inputs
             self.set(addr, (0 if self.muted else 1) << 14 | (0 if self.charging else 1) << 1)
+        elif addr == 0x40013100:                # COMP ready
+            self.set(addr, 1)
+        elif addr in (0x40013104, 0x40013400):  # COMP: supply/5 fell below / is above the threshold
+            above = self.supply() / 5 > ((self.get(0x40013530) & 63) + 1) * 1200 / 64
+            self.set(addr, int(above if addr == 0x40013400 else not above))
         elif addr == RADIO + 0x110:
             self.set(addr, int(not self.receiving))
+
+    def supply(self):
+        hz, motor, _ = self.outputs()
+        buzz = self.get(TIMERS[1] + 0x540) / self.get(TIMERS[1] + 0x544) if hz else 0
+        if self.weak and (motor > 0.45 or buzz > 0.2):    # no battery, and more than the charger can give
+            self.dips += 1
+            return 3000
+        if self.weak and self.t < 30:
+            return min(self.mv, 2000 + 100 * self.t)    # the charger filling the capacitors, slowed down
+        return self.mv
 
     def on_write(self, u, access, addr, size, value, data):
         value &= 0xFFFFFFFF
@@ -220,6 +236,8 @@ class Pager:
                 raise RuntimeError(f"never sleeps: stuck near {u.reg_read(UC_ARM_REG_PC):X}")
             pc = u.reg_read(UC_ARM_REG_PC) | 1
             out = self.outputs()
+            if out[0]:
+                self.loudest = max(self.loudest, self.get(TIMERS[1] + 0x540) / self.get(TIMERS[1] + 0x544))
             if out != self.state:
                 self.log.append((round(self.t), out))
                 self.state = out
@@ -310,27 +328,47 @@ def chip_settings():
     p = Pager(page=record(), uicr=False).run(5)
     assert p.resets == 1 and p.notes == [(0x10001304, 0xFFFFFFFC), (0x10001208, 0xFFFFFF5A)], p.notes
 
-def usb_pairing():
+def usb_pairing():                              # a new board: tests itself once, then takes a pairing
     say = [(1000, b"HELLO\n"), (1500, b"STATUS\n"), (2000, b"SCHEMA\n"), (3000, b"PAIR 01020304 " + KEY.hex().encode() + b"\n"),
            (3500, b"SET volume 50\n"), (9000, b"STATUS\n"), (9500, b"x" * 1100 + b"\n"), (12000, b"REBOOT\n")]
     p = Pager(usb=say, charging=True, hears=lambda t: air(0, 1, 50, 0, 1) if t > 7000 else None).run(14)
     r = p.replies
     assert len(r) == 8 and '"hnp-01"' in r[0] and r[2].endswith("]}]}") and r[3] == r[4] == r[7] == "OK" and r[6].startswith("ERR"), r
     assert '"id":"01020304"' in r[5] and '"needs":false' in r[5] and '"battery_mv":3900' in r[1], r
-    assert p.resets == 1 and len(p.alerts()) == 1
-    again = Pager(page=bytes(p.u.mem_read(0x3E000, 132)), hears=lambda t: air(0, 1, 51, 0, 2)).run(6)
-    assert len(again.alerts()) == 1             # still paired after the restart
+    tones = [t for t, o in p.log if o[0]]
+    assert p.resets == 1 and tones[0] < 6500 and tones[-1] > 7500, (p.resets, tones)   # the test's tone, then the done
+    again = Pager(page=bytes(p.u.mem_read(0x3E000, 0x2000)), hears=lambda t: air(0, 1, 51, 0, 2)).run(6)
+    assert len(again.alerts()) == 1, again.log  # still paired after the restart
 
 def jig_stays_dark():
     p = Pager(jig=True, page=record(), usb=[(1000, b"SELFTEST\n"), (5000, b"TEST needs\n")], hears=lambda t: air(1, 1, 9, 1, 1)).run(20)
     assert '"jig":true' in p.replies[0] and [o for _, o in p.log] == [DARK], p.log
+
+def usb_without_battery():                      # always a light on, and alerts back off when the supply gives way
+    p = Pager(page=record(), mv=4200, usb=[], weak=True, hears=lambda t: air(1, 0, 10, 1, 0) if t > 3000 else None).run(140)
+    assert len(p.alerts()) == 3 and any(o[1] for _, o in p.log) and 1 <= p.dips < 20, (p.alerts(), p.dips)
+    assert all(any(o[2]) for t, o in p.log if t > 50), p.log[:4]
+
+def new_board_on_power_bank():                  # waits for the supply, light on at once, tests itself, only once
+    p = Pager(mv=4200, usb=[], weak=True).run(12)
+    on = next(t for t, o in p.log if any(o[2]))
+    assert 11 <= on <= 12 and any(o[0] for _, o in p.log) and any(o[1] for _, o in p.log) and not p.resets, (on, p.log[:4])
+    again = Pager(mv=4200, usb=[], weak=True, page=bytes(p.u.mem_read(0x3E000, 132))).run(8)
+    assert not any(o[0] or o[1] for _, o in again.log), again.log
+
+def usb_after_power_dip():                      # it restarted while the buzzer was at 30 %: stay below that
+    p = Pager(page=record(), mv=4200, usb=[], hears=lambda t: air(1, 0, 10, 1, 0) if t > 1000 else None)
+    p.u.mem_write(0x20007FF0, struct.pack("<IHH", 0x504B4550, 300, 0))
+    p.run(70)
+    normal = Pager(page=record(), mv=4200, usb=[], hears=lambda t: air(1, 0, 10, 1, 0) if t > 1000 else None).run(70)
+    assert p.alerts() and 0.1 < p.loudest <= 0.151 and normal.loudest > 0.45, (p.loudest, normal.loudest)
 
 def self_test():
     p = Pager(page=record(), usb=[(1000, b"SELFTEST\n")]).run(9)
     assert len({o[0] for _, o in p.log}) > 100 and any(o[1] for _, o in p.log)
 
 
-SCENARIOS = [out_of_range, low_battery, needs_until_cleared, empty_battery, silence, done, usb_pairing, self_test, jig_stays_dark, muted, unpaired, chip_settings,
+SCENARIOS = [out_of_range, low_battery, needs_until_cleared, empty_battery, silence, done, usb_pairing, self_test, jig_stays_dark, usb_without_battery, new_board_on_power_bank, usb_after_power_dip, muted, unpaired, chip_settings,
              no_battery_reading, dead_crystal]
 
 

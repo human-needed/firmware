@@ -233,6 +233,33 @@ static void testPlayer() {
   CHECK(q.showing() == SHOW_NONE);              // stop also ends the one that waits
 }
 
+static void testUsbLimits() {
+  for (int r = 0; r <= 6400; r += 400) for (int g = 0; r + g <= 6400; g += 400) for (int b = 0; r + g + b <= 6400; b += 400) {
+    uint16_t s[3] = {(uint16_t)r, (uint16_t)g, (uint16_t)b};
+    ledForUsb(s);
+    int sum = s[0] + s[1] + s[2];
+    CHECK(sum >= LED_USB_MIN - 3 && sum <= LED_ON_MAX);
+    if (r + g + b) CHECK(!s[0] == !r && !s[1] == !g && !s[2] == !b);  // the same colour
+  }
+  Governor good;                                // a strong supply: up to what was asked for
+  uint16_t v = 0;
+  for (int i = 0; i < 100; i++) { uint16_t n = good.next(500, 10, false); CHECK(n >= v && n <= 500 && n - v <= 10); v = n; }
+  CHECK(v == 500 && good.next(200, 10, false) == 200);
+  Governor weak;                                // drops out above 150: settles below, tries it once
+  int dips = 0;
+  for (int i = 0; i < 1000; i++) { bool d = weak.level > 150; dips += d; v = weak.next(500, 10, d); }
+  CHECK(dips == 1 && v <= 150 && v >= 100);
+  Governor hopeless;
+  for (int i = 0; i < 100; i++) v = hopeless.next(500, 10, true);
+  CHECK(v == 10);
+  Governor again;                               // after a restart in the middle of an alert
+  again.restarted(300);
+  for (int i = 0; i < 100; i++) v = again.next(500, 10, false);
+  CHECK(v == 150);
+  again.restarted(5);
+  CHECK(again.ceiling == 10);
+}
+
 static void testLimits() {
   uint16_t d[3];
   for (uint32_t color : {0xFFFFFFu, 0xFF0000u, 0x00FF30u, 0xFF6A00u, 0x010101u, 0x8040FFu, 0u}) {
@@ -340,6 +367,7 @@ int main(int argc, char **argv) {
   testPacket();
   testEngine();
   testPlayer();
+  testUsbLimits();
   testLimits();
   testStore();
   testCommands(argc > 1 ? argv[1] : nullptr);

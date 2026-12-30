@@ -144,6 +144,8 @@ def build():
     for addr, word in UICR.items():
         mem.update({addr + i: b for i, b in enumerate(word.to_bytes(4, "little"))})
     path = os.path.join(OUT, f"humanneeded-hnp-01-{version()}.hex")
+    for old in glob.glob(os.path.join(OUT, "humanneeded-hnp-01-*.hex")):
+        os.remove(old)                   # the emulator and a release must not pick up an older version
     write_hex(mem, path)
     run([tool("size"), elf])
     print(f"{path}\n{len(data)} bytes of flash, SHA-256 {hashlib.sha256(open(path, 'rb').read()).hexdigest()}")
