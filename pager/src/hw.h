@@ -29,14 +29,20 @@ bool hwCharging();
 bool hwMutePin();
 uint16_t hwBatteryMv();     // rounded down to 0.1 V, 2700-4200; 0 = no answer. Needs the radio on
 
-// The supply (VDDH) in mV, in steps of 94. Quick, for the limits on USB power.
+// The supply (VDDH) in mV, in steps of 94.
 uint16_t hwSupplyMv();
-void hwSupplyWatch(bool on);
-bool hwSupplyDipped();      // below ~3.3 V now, or at any moment since the last call
+// While on, hardware switches the motor or buzzer off as soon as the supply is below 3.28 V, and on
+// again above 3.56 V. Change it only while both are off. Stays off if the supply is low to begin with.
+void hwGuard(bool on);
+bool hwSupplyDipped();      // the guard had to act since the last call
+// Switches one part fully on until the supply gives way: after how many us? LOAD_NONE = it never did
+// within 1 ms, so without a battery the part draws no current. Both must be off.
+#define LOAD_NONE 1000
+uint16_t hwLoadTest(int pin);
 
 // Survives a restart, and usually a short power dip too. If the supply gave way during an alert, the
-// next start knows how loud that was and stays below it, or it would restart for ever.
-struct Kept { uint32_t magic; uint16_t buzzer, motor; };  // 1/1000 on-time now, 0 = off
+// next start is quieter, or it would restart for ever. Every sound or vibration that ends well adds a bit.
+struct Kept { uint32_t magic; uint16_t loud, limit; };  // loud: one is on now; limit: 1/1000 of the wanted level
 #define KEPT ((volatile Kept *)0x20007FF0)
 #define KEPT_MAGIC 0x504B4550u
 

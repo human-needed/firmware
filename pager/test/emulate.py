@@ -57,7 +57,7 @@ def record():
 class Pager:
     def __init__(self, mv=3900, jig=False, muted=False, page=None, uicr=True, hears=lambda t: None, usb=None, charging=False, crystal=True, weak=False):
         self.mv, self.muted, self.hears, self.charging, self.has_crystal = mv, muted, hears, charging, crystal
-        self.weak, self.dips, self.loudest = weak, 0, 0
+        self.weak, self.loudest, self.pin_on, self.ppi = weak, 0, 0, 0
         self.t = 0.0                            # ms
         self.log = []                           # (time, (buzzer Hz, motor share, LEDs lit)) at every change
         self.notes, self.bad = [], []           # UICR writes; rules that were broken
@@ -121,18 +121,18 @@ class Pager:
             self.set(addr, (0 if self.muted else 1) << 14 | (0 if self.charging else 1) << 1)
         elif addr == 0x40013100:                # COMP ready
             self.set(addr, 1)
-        elif addr in (0x40013104, 0x40013400):  # COMP: supply/5 fell below / is above the threshold
-            above = self.supply() / 5 > ((self.get(0x40013530) & 63) + 1) * 1200 / 64
-            self.set(addr, int(above if addr == 0x40013400 else not above))
+        elif addr == 0x40013400:                # COMP: supply/5 above the threshold?
+            self.set(addr, int(self.supply() / 5 > ((self.get(0x40013530) & 63) + 1) * 1200 / 64))
+        elif addr == 0x40013104:                # COMP: it fell below since the last look
+            pins = self.get(0x50000504) & (1 << 5 | 1 << 7)
+            if self.weak and (pins and self.t - self.pin_on > 0.08 or any(self.outputs()[:2])):
+                self.set(addr, 1)
+        elif addr == TIMERS[1] + 0x548:         # the load test's stopwatch
+            self.set(addr, int((self.t - self.pin_on) * 1000))
         elif addr == RADIO + 0x110:
             self.set(addr, int(not self.receiving))
 
     def supply(self):
-        hz, motor, _ = self.outputs()
-        buzz = self.get(TIMERS[1] + 0x540) / self.get(TIMERS[1] + 0x544) if hz else 0
-        if self.weak and (motor > 0.45 or buzz > 0.2):    # no battery, and more than the charger can give
-            self.dips += 1
-            return 3000
         if self.weak and self.t < 30:
             return min(self.mv, 2000 + 100 * self.t)    # the charger filling the capacitors, slowed down
         return self.mv
@@ -152,6 +152,15 @@ class Pager:
             self.receiving = False
         elif addr == RADIO:
             self.bad.append("radio told to send")
+        elif addr == 0x50000508:
+            self.pin_on = self.t
+            self.set(0x50000504, self.get(0x50000504) | value)
+        elif addr == 0x5000050C:
+            self.set(0x50000504, self.get(0x50000504) & ~value)
+        elif addr == 0x4001F504:
+            self.ppi |= value
+        elif addr == 0x4001F508:
+            self.ppi &= ~value
         elif addr == 0x4001E504:
             self.nvmc = value
         elif addr == 0x4001E508:
@@ -344,10 +353,72 @@ def jig_stays_dark():
     p = Pager(jig=True, page=record(), usb=[(1000, b"SELFTEST\n"), (5000, b"TEST needs\n")], hears=lambda t: air(1, 1, 9, 1, 1)).run(20)
     assert '"jig":true' in p.replies[0] and [o for _, o in p.log] == [DARK], p.log
 
-def usb_without_battery():                      # always a light on, and alerts back off when the supply gives way
-    p = Pager(page=record(), mv=4200, usb=[], weak=True, hears=lambda t: air(1, 0, 10, 1, 0) if t > 3000 else None).run(140)
-    assert len(p.alerts()) == 3 and any(o[1] for _, o in p.log) and 1 <= p.dips < 20, (p.alerts(), p.dips)
-    assert all(any(o[2]) for t, o in p.log if t > 50), p.log[:4]
+def usb_without_battery():                      # always something on that keeps the charger awake
+    p = Pager(page=record(), mv=4200, usb=[(130000, b"STATUS\n")], weak=True, hears=lambda t: air(1, 0, 10, 1, 0) if t > 3000 else None).run(140)
+    assert len(p.alerts()) == 3 and any(o[1] == 0.76 for _, o in p.log) and p.loudest > 0.49, (p.alerts(), p.loudest)
+    assert all(any(o[2]) or o[0] or o[1] for t, o in p.log if t > 50), p.log[:4]
+    assert any(o[1] and not any(o[2]) for _, o in p.log) and '"tight":true' in p.replies[0], p.replies
+
+def usb_with_battery():                         # nothing gives way: light and motor as on the battery
+    p = Pager(page=record(), mv=4000, usb=[(20000, b"STATUS\n")], hears=lambda t: air(1, 0, 10, 1, 0) if t > 3000 else None).run(21)
+    assert {o[1] for _, o in p.log} == {0, 0.66} and all(any(o[2]) for t, o in p.log if t > 50) and '"tight":false' in p.replies[0], (p.log[:9], p.replies)
+
+def force():
+    say = [(1000, b"FORCE motor\n"), (5000, b"FORCE buzzer\n"), (9000, b"STATUS\n")]
+    for weak in (True, False):
+        p = Pager(page=record(), mv=4200, usb=list(say), weak=weak).run(10)
+        status = p.replies[2]
+        times = [int(re.search(part + r'_us":(\d+)', status)[1]) for part in ("motor", "buzzer")]
+        assert all(70 <= t < 200 for t in times) if weak else times == [1000, 1000], status
+        on = [[t for t, o in p.log if o[k]] for k in (1, 0)]
+        off = [next(t for t, o in p.log if t > on[k][-1]) for k in (0, 1)]
+        assert all(2900 < off[k] - on[k][0] < 3100 for k in (0, 1)) and not p.resets, (on, off)
+
+
+def circuit(p, ohm, henry, ms=12, farad=5e-6, charger=0.067, other=0.008, guard=True, on=None):
+    """The board without a battery, driven by the timer and PPI links that the image has set up for what is on now.
+    Charger, capacitors, one coil with its diode. -> (lowest supply, average current in the coil, share of time it is on)"""
+    ch, timer = next((c, t) for c, t in ((3, 1), (4, 2)) if p.get(0x40006510 + 4 * c) & 3 == 3 and t in p.timers)
+    T, G, PPI, COMP = TIMERS[timer], 0x40006000, 0x4001F000, 0x40013000
+    links = [(p.get(PPI + 0x510 + 8 * i), {p.get(PPI + 0x514 + 8 * i), p.get(PPI + 0x910 + 4 * i)}) for i in range(20)]
+    groups, enabled = [p.get(PPI + 0x800 + 4 * i) for i in range(2)], p.ppi
+    th = p.get(COMP + 0x530)
+    down, up = [((th >> s & 63) + 1) * 6 / 64 for s in (0, 8)]
+    end, period = p.get(T + 0x540), p.get(T + 0x544)
+    if on:
+        end = round(on * period)
+    volt, amp, pin, above, tick, low, total, high = 4.2, 0.0, False, True, 0, 9.0, 0.0, 0
+    dt, steps = 4 / 16e6, int(ms * 4000)
+    for step in range(steps):
+        events = set()
+        tick += 4
+        if tick - 4 < end <= tick: events.add(T + 0x140)
+        if tick >= period: tick -= period; events.add(T + 0x144)
+        if guard and above and volt < down: above = False; events.add(COMP + 0x104)
+        if guard and not above and volt > up: above = True; events.add(COMP + 0x108)
+        if events:
+            tasks = set().union(*[links[i][1] for i in range(20) if enabled >> i & 1 and links[i][0] in events])
+            if G + 0x30 + 4 * ch in tasks: pin = True
+            if G + 0x60 + 4 * ch in tasks: pin = False
+            for n in range(2):
+                if PPI + 8 * n in tasks: enabled |= groups[n]
+                if PPI + 8 * n + 4 in tasks: enabled &= ~groups[n]
+        amp = max(0, amp + ((volt if pin else -0.7) - amp * ohm) / henry * dt)
+        volt = min(4.2, volt + (charger - other - (amp if pin else 0)) / farad * dt)
+        low, total, high = min(low, volt), total + amp, high + pin
+    return low, total / steps, high / steps
+
+def supply_loop():                              # the cut-off, with the real links and a pessimistic board
+    for part, ohm, coils in (("motor", 40, (1e-4, 5e-4)), ("buzzer", 16, (3e-4, 2e-3))):
+        p = Pager(page=record(), mv=4200, usb=[(1000, b"FORCE " + part.encode() + b"\n")], weak=True).run(2.5)
+        for henry in coils:
+            for farad in (3e-6, 9e-6):
+                low, amps, share = circuit(p, ohm, henry, farad=farad)
+                old = circuit(p, ohm, henry, farad=farad, other=0.019, guard=False)
+                first = next(d for d in range(2, 80, 2) if circuit(p, ohm, henry, 4, farad, other=0.019, guard=False, on=d / 100)[0] < 3.28)
+                print(f"     {part} {henry * 1e6:.0f} uH, {farad * 1e6:.0f} uF: supply >= {low:.2f} V, coil {amps * 1000:.0f} mA = {amps * ohm:.2f} V, on {share:.0%}; "
+                      f"without the cut-off {old[0]:.2f} V, first sag at {first} %", flush=True)
+                assert low > 3.1 and amps > (0.055 if part == "motor" else 0.03), (part, low, amps)
 
 def new_board_on_power_bank():                  # waits for the supply, light on at once, tests itself, only once
     p = Pager(mv=4200, usb=[], weak=True).run(12)
@@ -356,19 +427,19 @@ def new_board_on_power_bank():                  # waits for the supply, light on
     again = Pager(mv=4200, usb=[], weak=True, page=bytes(p.u.mem_read(0x3E000, 132))).run(8)
     assert not any(o[0] or o[1] for _, o in again.log), again.log
 
-def usb_after_power_dip():                      # it restarted while the buzzer was at 30 %: stay below that
+def usb_after_power_dip():                      # it restarted in the middle of an alert: quieter now
     p = Pager(page=record(), mv=4200, usb=[], hears=lambda t: air(1, 0, 10, 1, 0) if t > 1000 else None)
-    p.u.mem_write(0x20007FF0, struct.pack("<IHH", 0x504B4550, 300, 0))
+    p.u.mem_write(0x20007FF0, struct.pack("<IHH", 0x504B4550, 1, 1000))
     p.run(70)
     normal = Pager(page=record(), mv=4200, usb=[], hears=lambda t: air(1, 0, 10, 1, 0) if t > 1000 else None).run(70)
-    assert p.alerts() and 0.1 < p.loudest <= 0.151 and normal.loudest > 0.45, (p.loudest, normal.loudest)
+    assert p.alerts() and 0.24 < p.loudest < 0.45 and normal.loudest > 0.45, (p.loudest, normal.loudest)
 
 def self_test():
     p = Pager(page=record(), usb=[(1000, b"SELFTEST\n")]).run(9)
     assert len({o[0] for _, o in p.log}) > 100 and any(o[1] for _, o in p.log)
 
 
-SCENARIOS = [out_of_range, low_battery, needs_until_cleared, empty_battery, silence, done, usb_pairing, self_test, jig_stays_dark, usb_without_battery, new_board_on_power_bank, usb_after_power_dip, muted, unpaired, chip_settings,
+SCENARIOS = [out_of_range, low_battery, needs_until_cleared, empty_battery, silence, done, usb_pairing, self_test, jig_stays_dark, usb_without_battery, usb_with_battery, force, supply_loop, new_board_on_power_bank, usb_after_power_dip, muted, unpaired, chip_settings,
              no_battery_reading, dead_crystal]
 
 

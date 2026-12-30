@@ -60,6 +60,8 @@ static void readBattery(uint32_t now) {
   if (empty) { app.player.stop(SHOW_NEEDS); app.player.stop(SHOW_DONE); }  // the red glow still shows
 }
 
+static bool showing();
+
 static void listenTask(uint32_t now) {
   uint8_t paired = pairedMask();
   Heard h;
@@ -85,7 +87,7 @@ static void listenTask(uint32_t now) {
   }
   if (!timeReached(now, nextCheck)) return;
   nextCheck = now + app.cfg.checkMs;
-  bool batteryDue = timeReached(now, nextBattery) && !app.player.showing();
+  bool batteryDue = timeReached(now, nextBattery) && !showing();
   // With USB power it also listens unpaired, so STATUS can show that the radio works.
   bool listen = (paired || app.facts.usb) && !empty;
   if (!listen && !batteryDue) return;
@@ -116,6 +118,7 @@ static void powerTask(uint32_t now) {
     if (usb) f.low = empty = false;
   }
   f.charging = hwCharging();
+  if (usb && !showing() && !f.jig) f.supplyMv = hwSupplyMv();  // the guard uses the same comparator
   if (f.charging) {
     sawCharging = true;
     charged = false;
@@ -184,7 +187,7 @@ static uint8_t storeFailed = 0;  // tries in a row
 
 static void saveTask(uint32_t now) {
   // Erasing stops the processor for a moment: not in the middle of an alert or a listening window.
-  if (!app.dirty || listening || app.player.showing() || (!app.reboot && !timeReached(now, app.saveAt))) return;
+  if (!app.dirty || listening || showing() || (!app.reboot && !timeReached(now, app.saveAt))) return;
   uint32_t words[STORE_WORDS];
   storeEncode(app.cfg, storeSeq + 1, words);
   int page = storeAt == 0 ? 1 : 0;
@@ -202,31 +205,62 @@ static void saveTask(uint32_t now) {
   storeSeq++;
 }
 
-static Governor buzzerLimit, motorLimit;
+static bool guardOn = false;
+static uint32_t forceEnd = 0;
+
+static void silent() {
+  motorSet(0);
+  buzzerSet(0, 0);
+  hwGuard(guardOn = false);
+}
+
+// FORCE: is the part there and drawing current? Then 3 s of it at its normal full level.
+static void forceTask(uint32_t now) {
+  if (app.forceAsked) {
+    silent();
+    bool motor = app.forceAsked == FORCE_MOTOR;
+    uint16_t us = app.facts.usb ? hwLoadTest(motor ? PIN_MOTOR : PIN_BUZZER) : 0;
+    (motor ? app.facts.motorUs : app.facts.buzzerUs) = us;
+    app.force = app.forceAsked;
+    app.forceAsked = 0;
+    forceEnd = now + 3000;
+  } else if (app.force && timeReached(now, forceEnd)) {
+    app.force = 0;
+  }
+}
+
+static bool showing() { return app.player.showing() || app.force || app.forceAsked; }
 
 static void outputs(uint32_t now) {
-  bool muted = app.facts.muted;
+  bool muted = app.facts.muted, usb = app.facts.usb;
   Output o = app.player.at(app.cfg, muted, now);
   uint16_t steps[3];
   ledSteps(o.color, o.level, app.cfg.brightness, steps);
   uint16_t buzzer = buzzerPermille(app.cfg.volume), motor = motorPermille(app.facts.batteryMv);
-
-  static bool watching = false, wasUsb = false;
-  if (app.facts.usb) {
-    ledForUsb(steps);
-    bool loud = o.hz || o.motor;
-    if (loud != watching) hwSupplyWatch(watching = loud);
-    bool dipped = watching && hwSupplyDipped();
-    if (o.hz) buzzer = buzzerLimit.next(buzzer, 10, dipped);
-    if (o.motor) motor = motorLimit.next(motor, 60, dipped);
-    else motorLimit.level = 0;  // it draws most when it starts: always from low
-  } else {
-    if (watching) hwSupplyWatch(watching = false);
-    if (wasUsb) buzzerLimit = motorLimit = Governor();
+  if (app.force) {
+    o.motor = app.force == FORCE_MOTOR;
+    o.hz = o.motor ? 0 : 2700;
+    buzzer = 500;
   }
-  wasUsb = app.facts.usb;
-  KEPT->buzzer = o.hz ? buzzer : 0;
-  KEPT->motor = o.motor ? motor : 0;
+
+  bool loud = o.hz || o.motor;
+  if (guardOn != (usb && loud)) {
+    silent();
+    if (loud && usb) hwGuard(guardOn = true);
+  }
+  if (!usb) app.facts.tight = false;
+  else if (hwSupplyDipped()) app.facts.tight = true;
+  if (app.facts.tight) motor = MOTOR_TIGHT;
+  if (KEPT->loud && !loud && KEPT->limit < 1000) KEPT->limit = KEPT->limit < 980 ? KEPT->limit + 20 : 1000;
+  KEPT->loud = loud;
+  app.facts.limit = KEPT->limit;
+  motor = (uint32_t)motor * KEPT->limit / 1000;
+  buzzer = (uint32_t)buzzer * KEPT->limit / 1000;
+
+  // The light keeps the charger awake, but not while something bigger does and needs the current.
+  if (app.facts.tight && (o.motor || (o.hz && buzzer >= 50))) steps[0] = steps[1] = steps[2] = 0;
+  else if (usb) ledForUsb(steps);
+
   // Off before on, so buzzer and motor never overlap.
   if (!o.motor) motorSet(0);
   buzzerSet(o.hz, buzzer);
@@ -249,11 +283,9 @@ int main() {
     readBattery(now);
     radioStop();
   }
-  if (KEPT->magic == KEPT_MAGIC && app.resetReason == 0) {
-    buzzerLimit.restarted(KEPT->buzzer);
-    motorLimit.restarted(KEPT->motor);
-  }
-  KEPT->buzzer = KEPT->motor = 0;
+  if (KEPT->magic != KEPT_MAGIC || KEPT->limit > 1000) KEPT->limit = 1000;
+  else if (KEPT->loud && app.resetReason == 0) KEPT->limit = KEPT->limit > 100 ? KEPT->limit / 2 : 50;
+  KEPT->loud = 0;
   KEPT->magic = KEPT_MAGIC;
   if (app.resetReason == 0) app.player.play(SHOW_HELLO, app.cfg, true, now);  // power-on: silent
 
@@ -270,14 +302,15 @@ int main() {
     usbTask(now);
     listenTask(now);
     onEvents(app.tracker.tick(app.cfg.every, now), now);
+    forceTask(now);
     outputs(now);
     if (isNew && app.facts.usb) { app.dirty = testNow = true; app.saveAt = now; isNew = false; }
     if (testNow && !app.dirty) { app.player.play(SHOW_SELFTEST, app.cfg, false, now); testNow = false; }
     saveTask(now);
-    if (app.reboot && (!app.dirty || storeFailed >= 3) && !replyPending() && now - replySince > 50 && !app.player.showing()) NVIC_SystemReset();
+    if (app.reboot && (!app.dirty || storeFailed >= 3) && !replyPending() && now - replySince > 50 && !showing()) NVIC_SystemReset();
 
     uint32_t wake = listening ? listenEnd : nextCheck;
-    if (app.player.showing()) wake = sooner(wake, now + FRAME_MS);
+    if (showing()) wake = sooner(wake, now + FRAME_MS);
     if (app.reboot || replyPending()) wake = sooner(wake, now + FRAME_MS);
     wake = sooner(wake, now + (app.facts.usb ? 500 : 4000));  // the watchdog wants to be fed
     if (!tud_task_event_ready() && !(tud_cdc_available() && !replyPending())) hwSleepUntil(wake);

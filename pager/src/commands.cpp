@@ -22,6 +22,8 @@ static void status(const App &app, Buf &out, uint32_t now) {
   out.addf("{\"proto\":%d,\"shown\":\"%s\",\"muted\":%s,\"mute_pin\":%d,\"battery_mv\":%u,\"low\":%s,\"charging\":%s,\"usb\":%s,\"jig\":%s",
            PAGER_PROTO, SHOW_NAMES[app.player.showing()], yes(f.muted), f.mutePin, f.batteryMv, yes(f.low),
            yes(f.charging), yes(f.usb), yes(f.jig));
+  out.addf(",\"supply\":{\"mv\":%u,\"tight\":%s,\"limit\":%u,\"motor_us\":%u,\"buzzer_us\":%u}", f.supplyMv, yes(f.tight),
+           f.limit, f.motorUs, f.buzzerUs);
   out.addf(",\"reset\":%lu,\"saved\":%s,\"radio\":{\"checks\":%lu,\"packets\":%lu,\"frames\":%lu,\"stale\":%lu},\"hosts\":[",
            (unsigned long)app.resetReason, yes(!app.dirty), (unsigned long)f.checks, (unsigned long)f.packets,
            (unsigned long)f.frames, (unsigned long)f.stale);
@@ -95,6 +97,12 @@ void runCommand(App &app, char *line, Buf &out, uint32_t now) {
   } else if (is("SELFTEST", 0)) {
     status(app, out, now);
     app.player.play(SHOW_SELFTEST, app.cfg, app.facts.muted, now);
+  } else if (is("FORCE", 1)) {
+    int part = !strcasecmp(a, "motor") ? FORCE_MOTOR : !strcasecmp(a, "buzzer") ? FORCE_BUZZER : 0;
+    if (!part) { out.add("ERR usage: FORCE <motor|buzzer>"); return; }
+    if (app.facts.jig) { out.add("ERR not in the jig"); return; }
+    app.forceAsked = part;
+    out.add("OK");
   } else if (is("REBOOT", 0)) {
     app.reboot = true;
     out.add("OK");

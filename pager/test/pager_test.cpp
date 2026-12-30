@@ -241,23 +241,7 @@ static void testUsbLimits() {
     CHECK(sum >= LED_USB_MIN - 3 && sum <= LED_ON_MAX);
     if (r + g + b) CHECK(!s[0] == !r && !s[1] == !g && !s[2] == !b);  // the same colour
   }
-  Governor good;                                // a strong supply: up to what was asked for
-  uint16_t v = 0;
-  for (int i = 0; i < 100; i++) { uint16_t n = good.next(500, 10, false); CHECK(n >= v && n <= 500 && n - v <= 10); v = n; }
-  CHECK(v == 500 && good.next(200, 10, false) == 200);
-  Governor weak;                                // drops out above 150: settles below, tries it once
-  int dips = 0;
-  for (int i = 0; i < 1000; i++) { bool d = weak.level > 150; dips += d; v = weak.next(500, 10, d); }
-  CHECK(dips == 1 && v <= 150 && v >= 100);
-  Governor hopeless;
-  for (int i = 0; i < 100; i++) v = hopeless.next(500, 10, true);
-  CHECK(v == 10);
-  Governor again;                               // after a restart in the middle of an alert
-  again.restarted(300);
-  for (int i = 0; i < 100; i++) v = again.next(500, 10, false);
-  CHECK(v == 150);
-  again.restarted(5);
-  CHECK(again.ceiling == 10);
+  CHECK(MOTOR_TIGHT * 4.2 / 1000 <= 3.2 && MOTOR_TIGHT * 3.28 / 1000 >= 2.3);
 }
 
 static void testLimits() {
@@ -355,6 +339,11 @@ static void testCommands(const char *schemaFile) {
   CHECK(run("UNPAIR all") == "OK" && configHostCount(app.cfg) == 0);
   CHECK(run("TEST done") == "OK" && app.player.showing() == SHOW_DONE);
   std::string schema = run("SCHEMA");
+  CHECK(run("FORCE motor") == "OK" && app.forceAsked == FORCE_MOTOR && run("force buzzer") == "OK" && app.forceAsked == FORCE_BUZZER);
+  CHECK(run("FORCE").substr(0, 3) == "ERR" && run("FORCE led").substr(0, 3) == "ERR");
+  app.facts.jig = true; app.forceAsked = 0;
+  CHECK(run("FORCE motor").substr(0, 3) == "ERR" && !app.forceAsked);
+  app.facts.jig = false;
   CHECK(balanced(schema) && balanced(run("GET all")) && balanced(run("SELFTEST")));
   if (schemaFile) {
     if (FILE *f = fopen(schemaFile, "wb")) { fputs(schema.c_str(), f); fclose(f); }

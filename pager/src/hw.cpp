@@ -254,19 +254,19 @@ uint16_t hwBatteryMv() {
 
 // The comparator can look at VDDH/5 against 1/64 steps of its 1.2 V reference: 94 mV of supply a step.
 
-static void compStart(int step) {
+static void compStart(int step, int up) {
   NRF_COMP->TASKS_STOP = 1;
   NRF_COMP->ENABLE = COMP_ENABLE_ENABLE_Enabled;
   NRF_COMP->PSEL = COMP_PSEL_PSEL_VddhDiv5;
   NRF_COMP->REFSEL = COMP_REFSEL_REFSEL_Int1V2;
   NRF_COMP->MODE = COMP_MODE_MAIN_SE << COMP_MODE_MAIN_Pos | COMP_MODE_SP_Normal << COMP_MODE_SP_Pos;
   NRF_COMP->HYST = 0;
-  NRF_COMP->TH = (uint32_t)(step + 1) << COMP_TH_THUP_Pos | (uint32_t)step << COMP_TH_THDOWN_Pos;
+  NRF_COMP->TH = (uint32_t)up << COMP_TH_THUP_Pos | (uint32_t)step << COMP_TH_THDOWN_Pos;
   NRF_COMP->EVENTS_READY = 0;
   NRF_COMP->TASKS_START = 1;
   for (volatile int i = 0; i < 1000 && !NRF_COMP->EVENTS_READY; i++) {}
   for (volatile int i = 0; i < 100; i++) {}  // ~10 us for VDDH/5 to settle
-  NRF_COMP->EVENTS_DOWN = 0;
+  NRF_COMP->EVENTS_DOWN = NRF_COMP->EVENTS_UP = 0;
 }
 
 static bool compAbove() {
@@ -285,20 +285,31 @@ uint16_t hwSupplyMv() {
   for (int bit = 32; bit; bit >>= 1) {
     int step = low + bit;
     if (step > 62) continue;
-    compStart(step);
+    compStart(step, step + 1);
     if (compAbove()) low = step;
   }
   compStop();
   return (low + 1) * 6000 / 64;
 }
 
-void hwSupplyWatch(bool on) {
-  if (on) compStart(34);  // 3.28 V: well above the 2.9 V where the charger falls back to ~7 mA
+#define GUARD_DOWN 34  // 3.28 V: well above the 2.9 V where the charger falls back to ~7 mA
+#define GUARD_UP   37  // 3.56 V
+
+static bool guarded;
+
+void hwGuard(bool on) {
+  guarded = false;
+  // Another part may have stopped just now: the supply recovers in less than a millisecond.
+  for (int i = 0; on && !guarded && i < 3; i++) {
+    if (i) sleepTicks(33);
+    guarded = hwSupplyMv() >= 3600;
+  }
+  if (guarded) compStart(GUARD_DOWN, GUARD_UP);
   else compStop();
 }
 
 bool hwSupplyDipped() {
-  bool dipped = NRF_COMP->EVENTS_DOWN || !compAbove();
+  bool dipped = guarded && NRF_COMP->EVENTS_DOWN;
   NRF_COMP->EVENTS_DOWN = 0;
   return dipped;
 }
@@ -306,6 +317,7 @@ bool hwSupplyDipped() {
 // ---- Light, buzzer, motor ----
 // The nRF52820 has no PWM block: a timer switches the pins through PPI and GPIOTE, without the
 // processor. GPIOTE channels: 0-2 red, green, blue; 3 buzzer; 4 motor.
+// PPI channels: 0-3 light, 4-9 buzzer or motor, whichever is on.
 
 static void link(int ppi, volatile uint32_t *event, volatile uint32_t *task, volatile uint32_t *task2 = nullptr) {
   NRF_PPI->CH[ppi].EEP = (uint32_t)event;
@@ -387,19 +399,61 @@ void ledSet(const uint16_t steps[3]) {
 }
 
 // One pin, on for `on` of every `period` ticks of 16 MHz. 0 = off.
+//
+// With the guard, the comparator also has a say. Both coils have a diode across them, so their current
+// runs on while the pin is off, and the pin can go off and on many times inside one `on`:
+//   supply below 3.28 V: pin off, and no new start (group 0) until it is back
+//   supply above 3.56 V: starts allowed again, and pin on at once if this is inside `on` (group 1)
+enum { PPI_START = 4, PPI_END, PPI_INSIDE, PPI_LOW, PPI_HIGH, PPI_RESUME };
+
 static void pwm(NRF_TIMER_Type *t, int channel, int pin, uint32_t period, uint32_t on) {
   timerOff(t);
+  for (int i = PPI_START; i <= PPI_RESUME; i++) NRF_PPI->CHENCLR = 1u << i;
   NRF_GPIOTE->CONFIG[channel] = 0;
   if (!on || inJig) return;
   pinToTimer(channel, pin);
   timerSetup(t, 0, TIMER_SHORTS_COMPARE1_CLEAR_Msk);
   t->CC[0] = on;
   t->CC[1] = period;
-  int ppi = 4 + 2 * (channel - 3);
-  link(ppi, &t->EVENTS_COMPARE[1], &NRF_GPIOTE->TASKS_SET[channel]);
-  link(ppi + 1, &t->EVENTS_COMPARE[0], &NRF_GPIOTE->TASKS_CLR[channel]);
+  volatile uint32_t *set = &NRF_GPIOTE->TASKS_SET[channel], *clear = &NRF_GPIOTE->TASKS_CLR[channel];
+  link(PPI_START, &t->EVENTS_COMPARE[1], set);
+  link(PPI_END, &t->EVENTS_COMPARE[0], clear, guarded ? &NRF_PPI->TASKS_CHG[1].DIS : nullptr);
+  if (guarded) {
+    NRF_PPI->CHG[0] = 1u << PPI_START;
+    NRF_PPI->CHG[1] = 1u << PPI_RESUME;
+    NRF_PPI->CH[PPI_RESUME].EEP = (uint32_t)&NRF_COMP->EVENTS_UP;  // only group 1 switches this one on
+    NRF_PPI->CH[PPI_RESUME].TEP = (uint32_t)set;
+    link(PPI_INSIDE, &t->EVENTS_COMPARE[1], &NRF_PPI->TASKS_CHG[1].EN);
+    link(PPI_LOW, &NRF_COMP->EVENTS_DOWN, clear, &NRF_PPI->TASKS_CHG[0].DIS);
+    link(PPI_HIGH, &NRF_COMP->EVENTS_UP, &NRF_PPI->TASKS_CHG[0].EN);
+    if (!compAbove()) NRF_PPI->CHENCLR = 1u << PPI_START;  // it went low before PPI_LOW was there
+  }
   t->TASKS_CLEAR = 1;
   t->TASKS_START = 1;
+}
+
+uint16_t hwLoadTest(int pin) {
+  if (inJig) return 0;
+  hwGuard(true);
+  if (!guarded) return 0;
+  timerOff(NRF_TIMER1);
+  timerSetup(NRF_TIMER1, 4, 0);  // 1 MHz
+  NRF_TIMER1->TASKS_CLEAR = 1;
+  uint32_t us = 0;
+  {
+    NoInterrupts lock;
+    NRF_TIMER1->TASKS_START = 1;
+    NRF_P0->OUTSET = 1u << pin;
+    // The second limit only matters if the timer stands still.
+    for (int i = 0; i < 20000 && us < LOAD_NONE && !NRF_COMP->EVENTS_DOWN; i++) {
+      NRF_TIMER1->TASKS_CAPTURE[2] = 1;
+      us = NRF_TIMER1->CC[2];
+    }
+    NRF_P0->OUTCLR = 1u << pin;
+  }
+  timerOff(NRF_TIMER1);
+  hwGuard(false);
+  return us < 1 ? 1 : us > LOAD_NONE ? LOAD_NONE : us;
 }
 
 void buzzerSet(uint16_t hz, uint16_t permille) {

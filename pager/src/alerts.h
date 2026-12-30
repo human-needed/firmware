@@ -79,13 +79,11 @@ uint16_t buzzerPermille(uint8_t volume);
 // Then everything runs from the charger chip: 67 mA at most, with only ~9 uF behind it. It also stops
 // for some milliseconds when less than ~7 mA is drawn, and the supply would drop out. So on USB:
 //  - the light never goes below LED_USB_MIN, about 11 mA, and glows white when there is nothing to show
-//  - motor and buzzer start low and go up only as long as the supply holds (Governor)
+//  - motor and buzzer get what is left: hardware cuts them off whenever the supply sags (hw.cpp, hwGuard)
+//  - if it does sag, the light goes out while they run. The motor (40 ohm) needs up to 2.3 V to start,
+//    58 mA, and that is only there without the light
 #define LED_USB_MIN 4000
 void ledForUsb(uint16_t steps[3]);
 
-struct Governor {
-  uint16_t level = 0, ceiling = 1000;  // 1/1000 on-time
-  // Called every frame while the part is on. `dipped`: the supply dropped since the last call.
-  void restarted(uint16_t at);         // the supply gave way at this level
-  uint16_t next(uint16_t want, uint16_t rise, bool dipped);
-};
+// Motor on-time while the supply is held at 3.3-3.6 V. Still at most 3.2 V, its limit, if it were 4.2 V.
+#define MOTOR_TIGHT 760

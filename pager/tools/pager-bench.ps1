@@ -7,12 +7,13 @@ Bluetooth broadcasts of docs/pager-protocol.md from this Windows PC. Windows Pow
   .\pager-bench.ps1 done             "done" for 30 s
   .\pager-bench.ps1 needs            "needs you" until Enter, then "cleared" for 30 s
   .\pager-bench.ps1 needs -Seconds 5 same, but clears by itself after 5 s
+  .\pager-bench.ps1 hardware COM7    motor, then buzzer, 3 s each at full: says whether they draw current
   .\pager-bench.ps1 usb COM7 STATUS  send one USB command and print the reply
   .\pager-bench.ps1 vector           print the test payload used by pager/test (sends nothing)
 
 The key and counters are kept in %LOCALAPPDATA%\HumanNeeded-pager-bench.json. Use it on a test PC only.
 #>
-param([Parameter(Mandatory, Position = 0)][ValidateSet('pair', 'done', 'needs', 'usb', 'vector')][string]$Do,
+param([Parameter(Mandatory, Position = 0)][ValidateSet('pair', 'done', 'needs', 'usb', 'hardware', 'vector')][string]$Do,
       [Parameter(Position = 1)][string]$Port,
       [Parameter(Position = 2, ValueFromRemainingArguments)][string[]]$Command, [int]$Seconds = 0)
 $ErrorActionPreference = 'Stop'
@@ -69,6 +70,26 @@ if ($Do -eq 'vector') {
     return
 }
 if ($Do -eq 'usb') { Send-Usb ($Command -join ' '); return }
+if ($Do -eq 'hardware') {
+    foreach ($part in 'motor', 'buzzer') {
+        "$($part): on for 3 seconds. Feel or listen."
+        $reply = Send-Usb "FORCE $part"
+        if ($reply.Trim() -ne 'OK') { throw "The pager said: $reply (firmware 0.0.2 or newer?)" }
+        Start-Sleep 5
+    }
+    try { $status = Send-Usb 'STATUS' } catch { throw 'The pager no longer answers: it probably restarted, because the supply gave way.' }
+    $s = $status | ConvertFrom-Json
+    foreach ($part in 'motor', 'buzzer') {
+        $us = $s.supply."$($part)_us"
+        if (-not $us) { "$($part): not measured. The supply was only $($s.supply.mv) mV, or there is no USB power." }
+        elseif ($us -lt 1000) { "$($part): draws current (supply sagged after $us us), so it is connected." }
+        elseif ($s.supply.tight) { "$($part): DRAWS NO CURRENT. Bad solder joint, or a broken part or transistor." }
+        else { "$($part): the supply did not sag. Normal with a battery. Without one the part draws no current." }
+    }
+    if ($s.supply.limit -lt 1000) { "The pager has restarted during an alert: levels are at $($s.supply.limit / 10) %." }
+    $status
+    return
+}
 if ($Do -eq 'pair') {
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     $key = New-Object byte[] 16; $rng.GetBytes($key)
