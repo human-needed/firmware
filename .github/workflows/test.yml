@@ -18,3 +18,17 @@ jobs:
             g++ -std=gnu++17 -Wall -Itest/stub -Ihumanneeded $flag test/audio_test.cpp humanneeded/core.cpp humanneeded/settings.cpp -o audio_test
             ./audio_test || exit 1
           done
+  pager:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: python3 pager/build.py --test
+      - name: Compiler and emulator
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy gcc-arm-none-eabi libnewlib-arm-none-eabi
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install unicorn==2.1.4 pycryptodome==4.8.1
+      - name: Build the image
+        run: python3 pager/build.py
+      - name: Run the image in the emulator
+        run: /tmp/venv/bin/python pager/test/emulate.py

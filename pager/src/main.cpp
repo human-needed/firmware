@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: FSL-1.1-ALv2
+// HumanNeeded pager v1 (board HNP-01 rev K, nRF52820). Everything runs in one loop that sleeps in
+// between: listen for a moment every 2 s, act on what was heard, answer USB, play alerts.
+#include "commands.h"
+#include "hw.h"
+#include "nrf.h"
+extern "C" {
+#include "tusb.h"
+}
+
+#define FRAME_MS          10      // light, sound and motor are updated this often during an alert
+#define BATTERY_EVERY_MS  60000
+#define LOW_GLOW_EVERY_MS 600000  // low battery: two short red glows, every 10 min
+#define CHARGE_GLOW_EVERY_MS 30000
+#define FULL_AFTER_MS     3000    // the charger has said "done" for this long
+#define LOW_MV            3500    // about 10 % left
+#define LOW_OVER_MV       3700
+#define EMPTY_MV          3200    // stop listening, so the cell is not run flat
+#define EMPTY_OVER_MV     3400
+#define REPLY_TIMEOUT_MS  400
+
+static App app;
+
+// ---- Listening ----
+
+static bool listening = false;
+static uint32_t nextCheck, listenEnd;
+static uint8_t heardMask;  // computers heard in this window
+static int channel = 37;
+static bool empty = false;
+static uint32_t nextBattery;
+
+static uint8_t pairedMask() {
+  uint8_t m = 0;
+  for (int i = 0; i < MAX_HOSTS; i++) if (app.cfg.host[i].used) m |= 1 << i;
+  return m;
+}
+
+static void onEvents(int ev, uint32_t now) {
+  if (empty) return;
+  if (ev & EV_CLEAR) app.player.stop(SHOW_NEEDS);
+  if (ev & EV_LOST) { app.player.stop(SHOW_NEEDS); app.player.play(SHOW_LOST, app.cfg, app.facts.muted, now); }
+  if (ev & EV_NEEDS) app.player.play(SHOW_NEEDS, app.cfg, app.facts.muted, now);
+  if (ev & EV_DONE) app.player.play(SHOW_DONE, app.cfg, app.facts.muted, now);
+  if (ev & EV_STALE) app.facts.stale++;
+}
+
+static void readBattery(uint32_t now) {
+  Facts &f = app.facts;
+  if (f.jig) return;
+  nextBattery = now + BATTERY_EVERY_MS;
+  // One dip must not switch the pager off: the highest of three counts.
+  uint16_t mv = 0;
+  for (int i = 0; i < 3; i++) { uint16_t v = hwBatteryMv(); if (v > mv) mv = v; }
+  f.batteryMv = mv;
+  if (hwUsbPower()) { f.low = empty = false; return; }
+  if (!mv) return;  // no answer: nothing is known, so nothing changes
+  f.low = f.batteryMv < (f.low ? LOW_OVER_MV : LOW_MV);
+  empty = f.batteryMv < (empty ? EMPTY_OVER_MV : EMPTY_MV);
+  if (empty) { app.player.stop(SHOW_NEEDS); app.player.stop(SHOW_DONE); }  // the red glow still shows
+}
+
+static void listenTask(uint32_t now) {
+  uint8_t paired = pairedMask();
+  Heard h;
+  while (radioNext(h)) {
+    for (int i = 0; i < MAX_HOSTS; i++) {
+      AirFrame f;
+      if (!app.cfg.host[i].used || !airOpen(app.cfg.host[i].key, h.payload, f)) continue;
+      app.facts.frames++;
+      app.facts.rssi[i] = h.rssi;
+      heardMask |= 1 << i;
+      onEvents(app.tracker.onFrame(i, f, app.cfg.every, now), now);
+      break;
+    }
+  }
+  if (listening) {
+    // Done early once every paired computer was heard.
+    if (timeReached(now, listenEnd) || !paired || (heardMask & paired) == paired) {
+      radioStop();
+      listening = false;
+      app.facts.packets = radioPackets();
+    }
+    return;
+  }
+  if (!timeReached(now, nextCheck)) return;
+  nextCheck = now + app.cfg.checkMs;
+  bool batteryDue = timeReached(now, nextBattery) && !app.player.showing();
+  // With USB power it also listens unpaired, so STATUS can show that the radio works.
+  bool listen = (paired || app.facts.usb) && !empty;
+  if (!listen && !batteryDue) return;
+  if (!radioStart(channel)) return;
+  if (batteryDue) readBattery(now);
+  if (!listen || empty) { radioStop(); return; }
+  channel = channel == 39 ? 37 : channel + 1;
+  heardMask = 0;
+  listening = true;
+  listenEnd = ms() + app.cfg.listenMs;
+  app.facts.checks++;
+}
+
+// ---- Power and the short glows ----
+
+static void powerTask(uint32_t now) {
+  Facts &f = app.facts;
+  static bool charged = false, sawCharging = false;
+  static uint32_t chargeGlow = 0, lowGlow = 0, lastCharging = 0;
+  auto glow = [&](Show s) { app.player.play(s, app.cfg, f.muted, now); };
+
+  bool usb = hwUsbPower();
+  if (usb != f.usb) {
+    f.usb = usb;
+    charged = sawCharging = false;
+    chargeGlow = now;
+    nextBattery = now;
+    if (usb) f.low = empty = false;
+  }
+  f.charging = hwCharging();
+  if (f.charging) {
+    sawCharging = true;
+    charged = false;
+    lastCharging = now;
+    if (timeReached(now, chargeGlow)) { glow(SHOW_CHARGING); chargeGlow = now + CHARGE_GLOW_EVERY_MS; }
+  } else if (usb && sawCharging && !charged && now - lastCharging >= FULL_AFTER_MS) {
+    charged = true;
+    glow(SHOW_FULL);
+  }
+  static bool wasLow = false;
+  if (f.low && (!wasLow || timeReached(now, lowGlow))) { glow(SHOW_LOW); lowGlow = now + LOW_GLOW_EVERY_MS; }
+  wasLow = f.low;
+}
+
+// ---- USB ----
+
+static char replyMem[4096];
+static Buf reply(replyMem, sizeof(replyMem));
+static size_t replySent = 0;
+static uint32_t replySince = 0;
+
+static bool replyPending() { return replySent < reply.len; }
+
+static void usbTask(uint32_t now) {
+  static LineReader reader;
+  static bool open = false;
+  tud_task();
+  if (!tud_cdc_connected()) {
+    if (open) tud_cdc_write_clear();  // the next program to open the port must not get the rest of this reply
+    open = false;
+    reply.clear();
+    replySent = 0;
+    if (!tud_mounted()) reader = LineReader();
+  } else {
+    open = true;
+  }
+  if (replyPending()) {
+    replySent += tud_cdc_write(reply.p + replySent, reply.len - replySent);
+    tud_cdc_write_flush();
+    if (replyPending() && now - replySince > REPLY_TIMEOUT_MS) {  // nobody reads: drop it, but end the line
+      tud_cdc_write_clear();
+      tud_cdc_write_char('\n');
+      reply.clear();
+      replySent = 0;
+    }
+    return;  // one command at a time
+  }
+  reader.tick(now);
+  while (!replyPending() && tud_cdc_available()) {
+    LineEvent ev = reader.feed((char)tud_cdc_read_char(), now);
+    if (ev == LINE_NONE || (ev == LINE_READY && !reader.buf[0])) continue;
+    reply.clear();
+    replySent = 0;
+    if (ev == LINE_TOO_LONG) reply.add("ERR line too long");
+    else runCommand(app, reader.buf, reply, now);
+    reply.addc('\n');
+    replySince = now;
+  }
+}
+
+// ---- Settings ----
+
+static uint32_t storeSeq = 0;
+static int storeAt = -1;
+static uint8_t storeFailed = 0;  // tries in a row
+
+static void saveTask(uint32_t now) {
+  // Erasing stops the processor for a moment: not in the middle of an alert or a listening window.
+  if (!app.dirty || listening || app.player.showing() || (!app.reboot && !timeReached(now, app.saveAt))) return;
+  uint32_t words[STORE_WORDS];
+  storeEncode(app.cfg, storeSeq + 1, words);
+  int page = storeAt == 0 ? 1 : 0;
+  hwFeedWatchdog();
+  storeWrite(page, words, STORE_WORDS);
+  if (memcmp(storePage(page), words, sizeof(words))) {
+    // The old record is still there. STATUS keeps saying "saved":false; try again, ever less often.
+    if (storeFailed < 12) storeFailed++;
+    app.saveAt = now + (1000UL << storeFailed);
+    return;
+  }
+  app.dirty = false;
+  storeFailed = 0;
+  storeAt = page;
+  storeSeq++;
+}
+
+static void outputs(uint32_t now) {
+  bool muted = app.facts.muted;
+  Output o = app.player.at(app.cfg, muted, now);
+  uint16_t steps[3];
+  ledSteps(o.color, o.level, app.cfg.brightness, steps);
+  // Off before on, so buzzer and motor never overlap.
+  if (!o.motor) motorSet(0);
+  buzzerSet(o.hz, buzzerPermille(app.cfg.volume));
+  if (o.motor) motorSet(motorPermille(app.facts.batteryMv));
+  ledSet(steps);
+}
+
+static uint32_t sooner(uint32_t a, uint32_t b) { return timeReached(a, b) ? b : a; }
+
+int main() {
+  hwInit();
+  configDefaults(app.cfg);
+  storeAt = storePick(storePage(0), storePage(1), app.cfg, storeSeq);
+  app.facts.serial = hwSerial();
+  app.facts.jig = hwInJig();
+  app.resetReason = hwResetReason();
+  uint32_t now = ms();
+  nextCheck = now;
+  if (radioStart(37)) {  // the battery reading needs the crystal running
+    readBattery(now);
+    radioStop();
+  }
+  if (app.resetReason == 0) app.player.play(SHOW_HELLO, app.cfg, true, now);  // power-on: silent
+
+  for (;;) {
+    hwFeedWatchdog();
+    now = ms();
+    app.facts.mutePin = hwMutePin();
+    app.facts.muted = app.facts.mutePin == MUTE_LEVEL;
+    powerTask(now);
+    usbTask(now);
+    listenTask(now);
+    onEvents(app.tracker.tick(app.cfg.every, now), now);
+    outputs(now);
+    saveTask(now);
+    if (app.reboot && (!app.dirty || storeFailed >= 3) && !replyPending() && now - replySince > 50 && !app.player.showing()) NVIC_SystemReset();
+
+    uint32_t wake = listening ? listenEnd : nextCheck;
+    if (app.player.showing()) wake = sooner(wake, now + FRAME_MS);
+    if (app.reboot || replyPending()) wake = sooner(wake, now + FRAME_MS);
+    wake = sooner(wake, now + (app.facts.usb ? 500 : 4000));  // the watchdog wants to be fed
+    if (!tud_task_event_ready() && !(tud_cdc_available() && !replyPending())) hwSleepUntil(wake);
+  }
+}
